@@ -1,0 +1,46 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Local editor, agent, and debug files
+.idea/
+.vscode/
+.zcode/
+.codegraph/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+/tests/debug*
+/tests/probe*
+*.har
+*.log
+*.tmp
+
+# Credentials and user data
+.env
+.env.*
+!.env.example
+.superstar-checker/
+session.json
+study_state.json
+study_stop.flag
+cookies.json
+*.sqlite
+*.sqlite3
+*.db
+*.pem
+*.pfx
+*.p12
+
+# Generated output and release packages
+/exports/
+*.zip
+*.whl
+*.exe
+*.msi
+.DS_Store
+Thumbs.db

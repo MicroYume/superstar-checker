@@ -1,311 +1,172 @@
-# Superstar Checker
+# superstar-checker
 
-<p align="center">
-  <strong>基于纯 HTTP 架构的超星学习通 MCP 服务端与命令行工具</strong>
-</p>
+超星学习通 MCP 服务器。支持查询课程和作业、提取题目和导出 PDF、暂存答案、查询成绩和获取课件。
+也可启动视频和文档学习任务。MCP 服务通过 HTTP 请求访问学习通，扫码登录可在浏览器或原生窗口显示二维码。
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Python-3.10%2B-blue?logo=python" alt="Python 3.10+">
-  <img src="https://img.shields.io/badge/Protocol-MCP%201.0-brightgreen" alt="MCP Protocol">
-  <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT">
-  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey" alt="Platform">
-</p>
+## 安装
 
----
+在项目根目录打开 PowerShell，使用 Python 3.10 或更新版本：
 
-**Superstar Checker** 是一个轻量级、高性能的超星学习通（泛雅平台）MCP（Model Context Protocol）工具集。无须运行重量级的无头浏览器（Puppeteer/Selenium），完全基于纯 HTTP 逆向协议实现，可无缝接入 **Cursor**、**Claude Desktop**、**Antigravity** 等各类支持 MCP 的 AI 客户端与编程助手。
-
----
-
-## 🌟 核心特性
-
-- ⚡ **纯 HTTP 驱动**：摒弃浏览器自动化框架，内存占用低（通常 < 50MB）、极速启动、资源消耗小。
-- 🤖 **原生 MCP 支持**：遵循标准 FastMCP 规范，与 AI 助手无缝联动，支持自然语言查询课程、章节与答题辅助。
-- 📦 **提供开箱即用便携版**：Windows 预编译便携包**内置独立 Python 运行环境与全部依赖**，免安装 Python、免配置虚拟环境，解压即用。
-- 🔐 **安全与隐私优先**：
-  - **双模式登录**：支持密码登录与扫码登录。终端密码输入支持逐字符 `*` 掩码遮罩，**凭据绝不流向 AI 上下文或日志**。
-  - **多形态扫码**：支持浏览器扫码、Win32 原生像素窗口扫码（无字体缩放失真）、终端半块字符（Unicode Half-block）与纯 ASCII 模式。
-  - **多账号确认**：检测到已有登录会话时强制确认切换，防止误操作覆盖会话。
-- 📚 **全生命周期课程管理**：
-  - 一键列出全部课程、班级及 `cpi` 标识。
-  - 递归解析章节层级树，精准统计任务点（文档、视频、测验）完成进度。
-- ⏱️ **合规视频学习引擎**：
-  - 遵循学习通平台反作弊机制，视频严格按 **1 倍速真实时长**推进心跳并上报进度，杜绝秒过封号风险。
-  - 文档/阅读任务秒级打卡。
-  - 支持后台线程播放、进度断点续传与主动中断（`study-start` / `study-stop`）。
-- 📝 **作业与随堂测验解析**：
-  - **自动解字体反爬（`cxsecret`）**：内置字形轮廓哈希解码器，自动还原被混淆生僻字替换的题干与选项。
-  - 题型全面支持：单选题、多选题、判断题、填空题（多空）、简答题等。
-  - **Human-in-the-Loop 安全暂存**：仅提供答案暂存接口（`save_homework`），**坚决不执行自动提交**。用户必须在官方客户端核对后手动提交，保障学术诚信与答题安全。
-- 📥 **通知与课件直链**：
-  - 结构化提取收件箱通知（自动关联作业/考试截止时间）。
-  - 提取章节内 PPT、PDF、视频等教学资料的直接下载直链。
-
----
-
-## 🚀 两种版本与安装方式
-
-本项目提供两种使用方式，你可以根据需求选择：
-
-| 比较维度 | 🟢 开箱即用便携版（推荐普通用户） | 🔵 源码开发版（推荐开发者 / 跨平台用户） |
-| :--- | :--- | :--- |
-| **适用人群** | 不需要/不熟悉 Python 开发环境的普通用户 | 开发者、二次开发人员、macOS / Linux 用户 |
-| **Python 依赖** | **完全不需要安装 Python**（包内已内置 Python 3.12 独立运行时） | 需要本地安装 Python 3.10+ |
-| **环境配置** | **零配置**，解压即可直接运行 | 需要创建虚拟环境并执行 `pip install -e .` |
-| **下载方式** | 前往 GitHub [Releases](../../releases) 下载 `Superstar_Checker_portable_*.zip` | 使用 `git clone` 克隆本仓库源码 |
-
----
-
-### 方案 A：Windows 开箱即用便携版（无需安装 Python）
-
-如果你使用的是 64 位 Windows 系统，并且**不想在电脑上安装 Python、pip 或配置环境变量**，请使用便携版：
-
-1. 前往 GitHub **[Releases](../../releases)** 页面，下载最新的便携包：`Superstar_Checker_portable_YYYY-MM-DD.zip`。
-2. 将压缩包**完整解压**到任意目录（例如 `D:\Tools\Superstar_Checker_portable\`），目录结构如下：
-   ```text
-   Superstar_Checker_portable/
-   ├── runtime/                    # 内置的 64 位 Python 独立环境与预装依赖
-   ├── superstar-checker.cmd       # 便携版命令行入口
-   ├── superstar-checker-mcp.cmd   # 便携版 MCP Server 启动入口
-   ├── 登录超星.bat                 # 双击交互式密码登录
-   ├── 扫码登录.bat                 # 双击浏览器扫码登录
-   ├── 扫码登录命令行.bat            # 双击原生无失真像素窗口扫码
-   ├── 启动刷课.bat                 # 启动后台学习任务
-   ├── 停止刷课.bat                 # 发送停止信号并保留已学进度
-   └── 退出登录.bat                 # 清除本机登录会话
-   ```
-3. **日常使用**：直接双击对应的 `.bat` 批处理文件即可（例如双击 `登录超星.bat` 或 `扫码登录.bat`）。
-4. **接入 MCP**：在 AI 客户端配置中直接指向解压后的 `runtime\python.exe`（详见下文配置）。
-
----
-
-### 方案 B：源码版安装（面向开发者 / 跨平台）
-
-如果你希望修改源码、参与开发，或者在 **macOS / Linux** 系统上使用：
-
-1. **环境准备**：需要本地安装 **Python 3.10 或更新版本**。
-2. **克隆代码与安装依赖**：
-
-```bash
-# 克隆代码仓库
-git clone https://github.com/MicroYume/Superstar_Checker.git
-cd Superstar_Checker
-
-# 创建并激活虚拟环境 (Windows PowerShell)
+```powershell
 python -m venv .venv
-.venv\Scripts\Activate.ps1
-
-# 安装项目依赖（以可编辑模式安装）
-pip install -e .
+.venv\Scripts\python.exe -m pip install -e .
 ```
 
-> **macOS / Linux 用户提示**：
-> ```bash
-> python3 -m venv .venv
-> source .venv/bin/activate
-> pip install -e .
-> ```
+## MCP 客户端配置
 
----
-
-## 🤖 接入 MCP 客户端
-
-将本项目作为标准 stdio MCP Server 接入你的 AI 客户端（如 **Claude Desktop**、**Cursor**、**Antigravity**、**VS Code** 等）。
-
-在客户端的 MCP 配置文件中添加配置项：
-
-### 1. 便携版配置（Windows 免装 Python）
-
-在 `claude_desktop_config.json` 或 `mcp.json` 中，将路径替换为你的实际解压目录：
+将示例路径替换为安装后的 `superstar-checker-mcp.exe` 的实际路径：
 
 ```json
 {
   "mcpServers": {
     "superstar-checker": {
-      "command": "C:\\path\\to\\Superstar_Checker_portable\\runtime\\python.exe",
-      "args": ["-m", "superstar_checker.server"]
+      "command": "D:\\Projects\\Superstar_Checker\\.venv\\Scripts\\superstar-checker-mcp.exe"
     }
   }
 }
 ```
 
-> 也可直接调用包内附带的启动脚本：
-> ```json
-> {
->   "mcpServers": {
->     "superstar-checker": {
->       "command": "C:\\path\\to\\Superstar_Checker_portable\\superstar-checker-mcp.cmd"
->     }
->   }
-> }
-> ```
+## 工具列表
 
-### 2. 源码版配置
+| 工具 | 说明 |
+|---|---|
+| `login` / `login_status` / `login_guide` / `logout` | 登录、检查会话、查看本机登录命令、退出。会话保存在 `~/.superstar-checker/session.json` |
+| `get_courses` | 课程列表（course_id / class_id / cpi 是后续所有课程级工具的参数） |
+| `get_chapters` | 章节树，标注每节任务数与完成状态 |
+| `study_chapter` | 文档/阅读打卡（秒级）；`include_videos=true` 时同步刷视频（真实时长，慎用） |
+| `start_studying` | **后台刷整门课**：视频按真实时长 1x 播放，不跳进度；立即返回 |
+| `study_status` | 后台任务实时进度（当前章节/视频、已处理数量） |
+| `stop_studying` | 优雅停止，进度保留在服务端，下次自动续播 |
+| `get_inbox_folders` | **收件箱文件夹列表**（自建文件夹 + 各夹通知数/未读数） |
+| `get_inbox_notices` | **收件箱通知**（支持按文件夹名/关键字/未读过滤）。老师的作业/测验通知解析为结构化条目：作业名、课程/班级/作业 ID、发布时间、直达链接、已读状态；普通通知返回发件人+正文 |
+| `get_homeworks` | "作业"栏列表（标题/状态/截止时间；很多课程此处为空） |
+| `get_quizzes` | **扫描章节测验**（本课程作业的实际存在形式，隐藏在章节任务点里，自带 enc 签名）。逐章扫描有增量缓存，量大时分批调用 |
+| `get_quiz_questions` | 查看章节测验题目（只读）。题干/选项已自动破解超星字体反爬，返回正常中文 |
+| `get_homework` | 抓取"作业"栏作业的题目（同样支持字体反爬解码） |
+| `extract_questions` | 提取作业或章节测验，返回精简题目或导出 PDF。用户未指定格式时会先询问 |
+| `save_homework` | **仅暂存**作业/测验答案（AI 在对话中作答后传入 `{题目id: 答案}`）。**本系统不支持自动提交**——暂存后请在学习通 App/网页人工核对并手动提交 |
+| `get_homework_score` | 已批阅作业的得分与正确答案 |
+| `get_materials` | 章节附件（PPT/PDF/视频）下载直链 |
 
-#### Windows 源码版：
-```json
-{
-  "mcpServers": {
-    "superstar-checker": {
-      "command": "C:\\path\\to\\Superstar_Checker\\.venv\\Scripts\\superstar-checker-mcp.exe"
-    }
-  }
-}
+答案格式：单选 `"A"`、多选 `"ABD"`、判断 `"true"/"false"`、填空多空用 `|` 分隔、简答/论述给纯文本。
+
+## 提取题目与导出 PDF
+
+把学习通作业链接发给 AI，说「提取这份作业的题目」。AI 调用 `extract_questions`，并询问是否导出 PDF。也可以直接说「提取这份作业并导出 PDF」。支持作业链接、已列出的作业 ID，以及 `get_quizzes` 返回的章节测验参数。
+
+- 精简文本默认每批 20 题，包含题号、题型、题干、选项和空数。图片按题号和图号附在结果里。可用 `start` 和 `limit` 选择题目范围。
+- PDF 保存在用户目录的 `.superstar-checker/exports`。调用结果只包含摘要、文件路径和 MCP 资源链接。图片无法读取时，PDF 会在对应位置标出。
+- 含 TeX 或 MathML 源内容的公式以文字保留，图片形式的公式按原图嵌入。
+
+## 收件箱用法（查作业的主要方式）
+
+老师布置作业走"通知"渠道，收件箱里作业类通知自带结构化附件（作业 ID + 直达链接）：
+
+```bat
+.venv\Scripts\superstar-checker.exe inbox-folders          :: 文件夹列表
+.venv\Scripts\superstar-checker.exe inbox --folder "课程通知"
+.venv\Scripts\superstar-checker.exe inbox --folder "课程通知" --unread
+.venv\Scripts\superstar-checker.exe inbox --kw 作业         :: 全收件箱按关键字搜
 ```
 
-#### macOS / Linux 源码版：
-```json
-{
-  "mcpServers": {
-    "superstar-checker": {
-      "command": "/path/to/Superstar_Checker/.venv/bin/python",
-      "args": ["-m", "superstar_checker.server"]
-    }
-  }
-}
+接 MCP 后一句话即可：**「看看我收件箱里有没有没读的作业通知，整理成清单」**——AI 会调
+`get_inbox_folders` + `get_inbox_notices(unread_only=true)`，按课程归并输出。
+
+## 刷课协议（重要）
+
+`start_studying` 按实际时长在后台推进视频进度，完成状态以学习通的响应为准。
+用 `study_status` 查看进度，用 `stop_studying` 暂停任务。
+
+## CLI 自测
+
+```bat
+.venv\Scripts\superstar-checker.exe login
+.venv\Scripts\superstar-checker.exe login --qr
+.venv\Scripts\superstar-checker.exe courses
+.venv\Scripts\superstar-checker.exe chapters <course_id> <class_id> <cpi>
+.venv\Scripts\superstar-checker.exe study <course_id> <class_id> <cpi> [max_chapters]   :: 仅文档
+.venv\Scripts\superstar-checker.exe study-start <course_id> <class_id> <cpi>            :: 后台刷课，持续显示进度，Ctrl+C 优雅停止
+.venv\Scripts\superstar-checker.exe study-status    :: 任意新窗口查看进度
+.venv\Scripts\superstar-checker.exe study-stop      :: 任意新窗口停止
+.venv\Scripts\superstar-checker.exe homeworks <course_id> <class_id> <cpi>
+.venv\Scripts\superstar-checker.exe quizzes <course_id> <class_id> <cpi> --max-chapters 40   :: 扫描章节测验
+.venv\Scripts\superstar-checker.exe quiz <course_id> <class_id> <cpi> <knowledge_id> <jobid> :: 看测验题目
+.venv\Scripts\superstar-checker.exe homework <work_id> <detail_url>
+.venv\Scripts\superstar-checker.exe inbox-folders
+.venv\Scripts\superstar-checker.exe inbox --folder "课程通知" --unread
+.venv\Scripts\superstar-checker.exe materials <course_id> <class_id> <cpi>
 ```
 
----
+## 测试
 
-## 💻 使用说明
-
-### 方式一：命令行（CLI）快速操作
-
-在便携版解压目录或源码虚拟环境中，均可直接运行命令行指令（便携版使用 `superstar-checker.cmd`，源码版使用 `superstar-checker`）：
-
-#### 1. 登录与身份管理
-```bash
-# 密码交互登录（终端密码星号掩码遮罩，回车确认）
-superstar-checker login
-
-# 浏览器扫码登录
-superstar-checker login --qr
-
-# 独立原生窗口扫码（推荐 Windows，不受终端排版与字体影响）
-superstar-checker login --qr --terminal
-
-# 检查当前登录状态
-superstar-checker status
-
-# 清除本机会话
-superstar-checker logout
+```powershell
+.venv\Scripts\python.exe -m pip install -e ".[test]"
+.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"
 ```
 
-#### 2. 课程与章节查询
-```bash
-# 查看所有已修课程（输出 course_id、class_id、cpi）
-superstar-checker courses
+## 已知限制
 
-# 查询指定课程的章节树与任务点完成情况
-superstar-checker chapters <course_id> <class_id> <cpi>
+- 考试（exam）不支持：签名参数依赖页面内 iframe，纯 HTTP 不可靠
+- **开了双因子验证（`containTwoFactorLogin`）的账号不支持扫码登录**——直接报错让你走密码登录，
+  没有做二次验证页那套流程
+- 成绩查询适用于已批阅作业
+- 超星页面结构偶尔变化，解析器（`decode.py`）可能需要跟进调整
+- 刷课节奏为保守 1x：整门课的视频总时长 = 刷课所需真实时间
+
+## 手动开关（双击 bat，不经过 AI）
+
+在项目根目录双击脚本。需要从桌面启动时，可以创建快捷方式。
+
+| 文件 | 作用 |
+|---|---|
+| `启动刷课.bat` | 输入课程、班级和 cpi，启动后台学习任务 |
+| `停止刷课.bat` | 停止后台刷课（进度保留在服务端，下次自动续播） |
+| `扫码登录.bat` | 浏览器里显示二维码，学习通扫一扫即可，全程不输入密码 |
+| `扫码登录命令行.bat` | 无浏览器兜底：Win32 原生像素窗口显示二维码 |
+| `登录超星.bat` | 交互式登录（密码 `*` 回显，不经过任何对话） |
+| `退出登录.bat` | 清除会话（换账号用：先退出再点登录） |
+
+MCP 进程会自动感知磁盘会话变化（登出/换号后无需重启）。
+
+## 扫码登录（推荐，全程不碰密码）
+
+如果本机已有登录会话，密码登录和扫码登录都会先显示当前 uid，并询问是否切换账号。
+直接回车或输入其他内容会取消登录：不会读取手机号/密码，也不会生成二维码；只有确认切换后才会进入对应登录流程。
+确认切换会替换本地会话；如果正在后台刷课，切换前会先停止刷课。此提示只是保护单账号会话，
+本项目不支持多账号同时登录或同时刷课。
+
+双击 `扫码登录.bat`，或命令行：
+
+```bat
+.venv\Scripts\superstar-checker.exe login --qr
 ```
 
-#### 3. 任务学习与视频刷课
-```bash
-# 仅完成章节文档/阅读打卡任务（不播放视频）
-superstar-checker study <course_id> <class_id> <cpi>
+如果浏览器打开慢、卡顿或不可用，双击 `扫码登录命令行.bat`，或运行：
 
-# 启动后台视频学习引擎（真实 1 倍速播放并自动续播）
-superstar-checker study-start <course_id> <class_id> <cpi>
-
-# 查看当前后台视频播放进度
-superstar-checker study-status
-
-# 停止后台视频学习（进度已自动保存至服务端）
-superstar-checker study-stop
+```bat
+.venv\Scripts\superstar-checker.exe login --qr --terminal
 ```
 
-#### 4. 作业与测验
-```bash
-# 获取课程作业列表
-superstar-checker homeworks <course_id> <class_id> <cpi>
+命令行模式默认打开 Win32 原生像素窗口，二维码按正方形像素绘制，不受终端字体宽高比影响；
+若原生窗口不可用，可追加 `--half-block` 使用半块字符，或追加 `--ascii` 使用纯 ASCII 兼容模式。
 
-# 获取指定作业题目（题干、选项、题型，已自动还原字体反爬）
-superstar-checker homework <work_id>
+用学习通 App 的「扫一扫」扫描二维码，在手机上确认登录。二维码约 150 秒过期，程序最多显示 4 张码。
 
-# 扫描课程章节测验
-superstar-checker quizzes <course_id> <class_id> <cpi>
+## 登录引导机制
+
+MCP 进程里没有有效会话时，任何工具的报错都会**自带可执行的登录命令**，AI 会原样转给你：
+
+在项目根目录也可以直接运行：
+
+```powershell
+.venv\Scripts\superstar-checker.exe login
 ```
 
-#### 5. 资料与收件箱通知
-```bash
-# 获取章节附件直链（PPT、PDF 等）
-superstar-checker materials <course_id> <class_id> <cpi>
+在终端里输入手机号和密码（有 `*` 回显，Backspace 删除、Esc 清空），密码**不经过对话**。
+不想输密码就在同一条命令后面加 `--qr` 改扫码（`login_guide` 会把两条都给你）。
+登录成功后 MCP 进程会自动从磁盘恢复会话（`ensure_login` 内置 reload），无需重启。
+AI 也可主动调用 `login_guide` / `login_status` 工具获取这条命令和操作步骤。
 
-# 查看收件箱通知（作业截止、开课提醒等）
-superstar-checker inbox --limit 20
-```
+## 许可证
 
----
-
-### 方式二：Windows 快捷批处理脚本（双击即用）
-
-根目录下提供了一系列常用的快捷批处理工具，双击即可执行：
-
-| 脚本文件 | 功能说明 |
-| :--- | :--- |
-| `登录超星.bat` | 终端交互式密码登录（星号掩码防窥） |
-| `扫码登录.bat` | 打开默认浏览器扫码登录 |
-| `扫码登录命令行.bat` | Win32 原生像素窗口扫码（适应任何终端字体） |
-| `启动刷课.bat` | 交互式输入或传参启动课程学习引擎 |
-| `停止刷课.bat` | 发送终止信号暂停刷课（保留已学进度） |
-| `退出登录.bat` | 清除本机登录缓存与持久化会话 |
-
----
-
-## 🛠️ MCP 工具清单
-
-接入 MCP 后，AI 助手可直接调用以下 14 项工具：
-
-| 工具名称 | 分类 | 说明 |
-| :--- | :--- | :--- |
-| `login` / `login_status` / `logout` | 认证 | 登录状态检查、引导登录与登出 |
-| `get_courses` | 课程 | 获取账号下所有课程、班级及 `cpi` 参数 |
-| `get_chapters` | 课程 | 查询章节层级树、任务点清单与完成状态 |
-| `study_chapter` | 学习 | 同步完成小节内的文档/阅读打卡 |
-| `start_studying` | 学习 | 后台非阻塞启动全课程视频实时学习（1x 倍速安全播放） |
-| `study_status` / `stop_studying` | 学习 | 查询后台播放实时进度与安全暂停 |
-| `get_homeworks` | 作业 | 获取作业列表、状态与截止时间 |
-| `get_homework` | 作业 | 解析作业全部题目（自动解除字体反爬） |
-| `get_quizzes` / `get_quiz_questions` | 作业 | 发现并读取章节内随堂测验题目 |
-| `save_homework` | 作业 | 暂存题目答案（**仅暂存，绝不自动提交**） |
-| `get_homework_score` | 作业 | 查询已批阅作业的得分与官方解析 |
-| `get_materials` | 资源 | 批量提取章节讲义、课件（PPT/PDF）直链 |
-| `get_inbox_folders` / `get_inbox_notices` | 通知 | 收件箱通知结构化提取与关键字过滤 |
-
----
-
-## 🧪 测试与验证
-
-源码版提供完善的离线单元测试与 MCP 接口冒烟测试，不依赖外部网络与真实凭据：
-
-```bash
-# 执行核心逻辑单元测试（包含加密、字体反爬、二维码排版、多域 Cookie 等）
-python tests/unit_test.py
-
-# 执行 MCP stdio 接口通讯冒烟测试
-python tests/smoke_test.py
-```
-
----
-
-## 🔒 数据与安全说明
-
-1. **会话凭据存储**：登录成功的 Cookie 与用户 ID 仅保存在本机用户主目录下的 `.superstar-checker/session.json`。请勿将此文件分享或上传至公开代码仓库。
-2. **密码安全性**：终端密码输入直接经由本机终端驱动，不经过任何外部服务器或 AI 模型上下文。
-3. **作业防作弊与学术诚信**：为避免产生未确认的提交事故，**本工具不提供任何自动提交作业功能**。所有暂存答案务必在官方学习通 App 或网页中人工核验后手动提交。
-
----
-
-## ⚖️ 免责声明
-
-1. 本项目仅供编程学习、接口逆向工程与自动化办公辅助研究，不得用于任何违反超星学习通服务条款或学校规定的商业及恶意作弊场景。
-2. 用户应当知悉平台使用规范，因不当使用造成的一切后果由用户自行承担，开发者不承担任何法律责任。
-3. 学习通平台接口或加密机制变更可能导致部分功能失效，欢迎社区反馈与贡献 PR。
-
----
-
-## 📄 许可证与第三方致谢
-
-- 本项目采用 **[MIT License](LICENSE)** 开源许可证，版权署名：`MicroYume`。
-- **字体解密模块致谢**：字体轮廓哈希逆向算法及 `font_map_table.json` 参考并衍生自 [SocialSisterYi/xuexiaoyi-to-xuexitong-tampermonkey-proxy](https://github.com/SocialSisterYi/xuexiaoyi-to-xuexitong-tampermonkey-proxy)（遵循 Apache-2.0 / MIT 许可证）。详细版权声明请参见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+项目采用 [MIT 许可证](LICENSE)。字体解码和映射表的上游来源见 [第三方声明](THIRD_PARTY_NOTICES.md)。

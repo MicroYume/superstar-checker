@@ -98,7 +98,8 @@ class ChaoxingClient:
 
     # ---- 底层请求 ----
 
-    def request(self, method: str, url: str, **kw) -> httpx.Response:
+    def request(self, method: str, url: str, *, max_bytes: int | None = None,
+                **kw) -> httpx.Response:
         """带全局限速的单次请求。"""
         with self._io_lock:
             wait = self._min_interval - (time.monotonic() - self._last_request)
@@ -106,16 +107,30 @@ class ChaoxingClient:
                 time.sleep(wait)
             self._last_request = time.monotonic()
             try:
-                return self._client.request(method, url, **kw)
+                if max_bytes is None:
+                    return self._client.request(method, url, **kw)
+                with self._client.stream(method, url, **kw) as resp:
+                    content = bytearray()
+                    if resp.status_code == 200:
+                        for chunk in resp.iter_bytes(chunk_size=64 * 1024):
+                            if len(content) + len(chunk) > max_bytes:
+                                raise ChaoxingError("学习通返回的文件超过读取上限")
+                            content.extend(chunk)
+                    headers = {key: value for key, value in resp.headers.items()
+                               if key not in ("content-encoding", "content-length")}
+                    return httpx.Response(resp.status_code, headers=headers,
+                                          content=bytes(content), request=resp.request)
             except httpx.HTTPError as e:
                 raise ChaoxingError(f"网络请求失败: {e}") from e
 
-    def follow(self, url: str, **kw) -> httpx.Response:
+    def follow(self, url: str, *, allow_url=None, **kw) -> httpx.Response:
         """GET 并手动跟随 3xx；一旦从业务域名跳向登录页视为会话失效。
 
         注意：后续跳转请求不能复用调用方的 params，否则会覆盖
         302 Location 自带的 query（如 stu 页面 URL 里的 enc 签名）。
         """
+        if allow_url is not None and not allow_url(url):
+            raise ChaoxingError("只读取受支持的学习通链接")
         hop_kw = dict(kw)
         resp = self.request("GET", url, **hop_kw)
         for _ in range(6):
@@ -130,6 +145,8 @@ class ChaoxingClient:
             if ("passport2.chaoxing.com" in nxt
                     and "passport2.chaoxing.com" not in str(resp.url)):
                 raise SessionExpired()
+            if allow_url is not None and not allow_url(nxt):
+                raise ChaoxingError("学习通链接跳转到了不受支持的地址")
             hop_kw.pop("params", None)
             resp = self.request("GET", nxt, **hop_kw)
         if resp.status_code == 403:

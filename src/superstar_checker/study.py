@@ -16,7 +16,7 @@ import threading
 import time
 from pathlib import Path
 
-from .client import CaptchaRequired, ChaoxingError, ChaoxingClient
+from .client import CaptchaRequired, ChaoxingError, ChaoxingClient, SessionExpired
 from .decode import (attachment_kind, otherinfo_node_id, parse_chapters,
                      parse_marg, trim_otherinfo)
 
@@ -139,10 +139,9 @@ def _study_media(client: ChaoxingClient, ctx: dict, att: dict, name: str,
                  progress_cb=None) -> dict:
     """按真实时间 1x 节奏刷完一个视频/音频。
 
-    从服务端记录的进度续播；每 ~58s（reportTimeInterval）上报一次 isdrag=3，
+    启动和续播时先上报当前进度，再按 reportTimeInterval 定时上报，
     到达时长后发 isdrag=4 收尾。不跳进度。
     """
-    prop = att.get("property") or {}
     ctx["dtype"] = "Audio" if attachment_kind(att) == "audio" else "Video"
     meta = _video_meta(client, att.get("objectId", ""), ctx["dtype"])
     duration = int(meta.get("duration", 0))
@@ -151,11 +150,8 @@ def _study_media(client: ChaoxingClient, ctx: dict, att: dict, name: str,
 
     start = int(att.get("playTime") or 0) // 1000
     if start >= duration:
-        # 进度已在结尾但任务未判通过：服务端记录了全程却缺少会话真实观看时长，
-        # 只能从头按真实节奏重刷（否则永远无法判过）
+        # 记录进度已到结尾，但平台仍标记该任务未通过。
         start = 0
-        if progress_cb:
-            progress_cb(name, 0, duration)
 
     interval = 58
     defaults = ctx.get("defaults") or {}
@@ -163,14 +159,22 @@ def _study_media(client: ChaoxingClient, ctx: dict, att: dict, name: str,
             20 <= defaults["reportTimeInterval"] <= 120:
         interval = defaults["reportTimeInterval"]
 
-    t0 = time.time()
+    if stop_event is not None and stop_event.is_set():
+        return {"name": name, "status": "stopped", "detail": f"进度 {start}/{duration}s"}
+    body = _report_log(client, ctx, att, meta, start, 3)
+    if body.get("isPassed"):
+        return {"name": name, "status": "passed", "detail": "平台已确认完成"}
+    if progress_cb:
+        progress_cb(name, start, duration)
+
+    t0 = time.monotonic()
     playing = start
     next_report_at = playing + interval
     while playing < duration:
         if stop_event is not None and stop_event.is_set():
             return {"name": name, "status": "stopped",
                     "detail": f"进度 {playing}/{duration}s（已保留，下次续播）"}
-        playing = min(start + int(time.time() - t0), duration)
+        playing = min(start + int(time.monotonic() - t0), duration)
         if playing >= next_report_at or playing >= duration:
             body = _report_log(client, ctx, att, meta, playing, 3)
             if body.get("isPassed"):
@@ -179,20 +183,23 @@ def _study_media(client: ChaoxingClient, ctx: dict, att: dict, name: str,
             next_report_at = playing + interval
             if progress_cb:
                 progress_cb(name, playing, duration)
-        time.sleep(1.0)
+        if playing < duration:
+            time.sleep(1.0)
 
     body = _report_log(client, ctx, att, meta, duration, 4)
     for _ in range(2):
         if body.get("isPassed"):
             break
+        if stop_event is not None and stop_event.is_set():
+            return {"name": name, "status": "stopped", "detail": "已停止等待平台确认"}
         time.sleep(3)
         body = _report_log(client, ctx, att, meta, duration, 4)
     if progress_cb:
         progress_cb(name, duration, duration)
-    return {"name": name,
-            "status": "passed" if body.get("isPassed") else "failed",
-            "detail": f"真实播放完成（{duration}s）" if body.get("isPassed")
-            else "播完上报未判通过，稍后重试"}
+    if body.get("isPassed"):
+        return {"name": name, "status": "passed", "detail": f"真实播放完成（{duration}s）"}
+    return {"name": name, "status": "failed", "reason": "unconfirmed",
+            "detail": "播完后平台未确认通过"}
 
 
 def _study_document(client: ChaoxingClient, ctx: dict, att: dict, name: str) -> dict:
@@ -259,6 +266,25 @@ def _attachment_name(att: dict) -> str:
     return "任务点"
 
 
+def _retry_unconfirmed_media(client, ctx, attachment, name, stop_event, progress_cb):
+    try:
+        fresh_items, defaults = fetch_card_attachments(
+            client, ctx["course_id"], ctx["clazz_id"], ctx["cpi"], ctx["knowledge_id"])
+    except (CaptchaRequired, SessionExpired):
+        raise
+    except ChaoxingError:
+        return {"name": name, "status": "failed", "reason": "unconfirmed",
+                "detail": "播完后平台未确认通过，暂时无法刷新章节"}
+    fresh = next((item for item in fresh_items if item.get("jobid") == attachment["jobid"]), None)
+    if fresh is None:
+        return {"name": name, "status": "failed", "reason": "unconfirmed",
+                "detail": "播完后平台未确认通过，刷新章节后未找到该任务"}
+    if fresh.get("isPassed") is True or fresh.get("isPassed") == "true":
+        return {"name": name, "status": "passed", "detail": "刷新章节后平台确认完成"}
+    retry_ctx = {**ctx, "defaults": defaults, "report_url": defaults.get("reportUrl")}
+    return _study_media(client, retry_ctx, fresh, name, stop_event, progress_cb)
+
+
 def study_attachments(client: ChaoxingClient, course_id, clazz_id, cpi,
                       knowledge_id, attachments: list[dict],
                       defaults: dict | None = None,
@@ -280,6 +306,9 @@ def study_attachments(client: ChaoxingClient, course_id, clazz_id, cpi,
             continue
         if kind in ("video", "audio", "media"):
             res = _study_media(client, ctx, att, name, stop_event, progress_cb)
+            if (res.get("reason") == "unconfirmed" and att.get("jobid")
+                    and (stop_event is None or not stop_event.is_set())):
+                res = _retry_unconfirmed_media(client, ctx, att, name, stop_event, progress_cb)
         elif kind == "document":
             res = _study_document(client, ctx, att, name)
         elif kind == "read":
@@ -436,6 +465,7 @@ class StudyManager:
 
     def _run(self, client, course_id, clazz_id, cpi):
         run_error = ""
+        has_unfinished = False
         try:
             try:
                 chapters = fetch_chapters(client, course_id, clazz_id, cpi)
@@ -475,6 +505,8 @@ class StudyManager:
                            [{"name": ch["title"], "status": "failed", "detail": str(e)}],
                            "summary": f"未处理异常: {e}"}
                 with self._lock:
+                    has_unfinished |= any(item["status"] not in ("passed", "skipped")
+                                          for item in res["results"])
                     self._state["results"].append({"chapter": ch["title"],
                                                    "summary": res["summary"],
                                                    "results": res["results"]})
@@ -487,8 +519,10 @@ class StudyManager:
                 if run_error:
                     self._state["current"] = "异常停止"
                     self._state["error"] = run_error
+                elif self._stop.is_set():
+                    self._state["current"] = "已停止"
                 else:
-                    self._state["current"] = "已停止" if self._stop.is_set() else "全部完成"
+                    self._state["current"] = "有任务未通过" if has_unfinished else "全部完成"
                 _save_state(self._state)
 
     def stop(self) -> dict:

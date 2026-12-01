@@ -1,13 +1,21 @@
 """FastMCP 服务器：把超星客户端能力暴露为 MCP 工具。"""
 
+import asyncio
+import base64
 import functools
-from typing import Any
+import json
+import re
+from typing import Any, Literal
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
+from mcp import McpError
+from mcp.types import CallToolResult, ImageContent, ResourceLink, TextContent
+from pydantic import BaseModel, Field
 
 from . import materials, notice, session_store, study, work
 from .client import ChaoxingClient, ChaoxingError
 from .decode import QUESTION_TYPE_NAMES
+from .question_export import QuestionImages, number_parts, parts_as_text
 from .study import MANAGER
 
 mcp = FastMCP(
@@ -17,6 +25,10 @@ mcp = FastMCP(
         "start_studying（后台按真实时长刷视频，study_status 查进度，stop_studying 停止）/"
         "study_chapter（文档打卡）/ (get_quizzes → get_quiz_questions → save_homework 测验) / "
         "get_inbox_folders + get_inbox_notices（收件箱作业通知整理）。"
+        "用户要求提取网页题目时用 extract_questions。若用户未指定格式，"
+        "先让用户选择是否导出 PDF；若工具返回 needs_user_choice，把 question 问给用户，"
+        "并在得到回答后用同一来源重调，指定 output=pdf 或 text。"
+        "用户只要求导出时，给出 PDF 路径，无须读取文件再复述题目。"
         "答题规则：题目由你在对话中作答，作答后调用 save_homework 仅暂存。"
         "本系统【不支持自动提交】（风险控制，已禁用）：暂存后必须提醒用户在学习通"
         "App/网页中人工核对并手动提交。收件箱通知的 is_read 只代表通知已读，"
@@ -46,6 +58,48 @@ def _guard(fn):
             # MCP 工具应返回结构化错误，避免解析器或接口格式变化直接打断会话。
             return {"error": f"工具执行失败: {e}"}
     return wrapper
+
+
+def _with_question_images(client: ChaoxingClient, result: dict) -> dict | CallToolResult:
+    """Attach fetchable question images as MCP image blocks and retain JSON data."""
+    questions = result.get("questions") if isinstance(result, dict) else None
+    if not isinstance(questions, list) or not any(q.get("images") for q in questions):
+        return result
+
+    content = []
+    image_count = 0
+    image_bytes = 0
+    for question in questions:
+        content.append(TextContent(
+            type="text", text=json.dumps(question, ensure_ascii=False)))
+        for image in question.get("images", []):
+            url = image.get("url", "")
+            if not url:
+                continue
+            label = f"题目 {question.get('id', '')} 图片: {image.get('alt') or url}"
+            if image_count >= 12:
+                content.append(TextContent(type="text", text=f"{label}（已达到图片数量上限）"))
+                continue
+            image_count += 1
+            try:
+                response = client.follow(url, allow_url=work.is_chaoxing_url,
+                                         max_bytes=4 * 1024 * 1024, headers={
+                    "Referer": "https://mooc1.chaoxing.com/mooc2/work/list"})
+                mime_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
+                if (response.status_code != 200 or not mime_type.startswith("image/")
+                        or len(response.content) > 4 * 1024 * 1024
+                        or image_bytes + len(response.content) > 8 * 1024 * 1024):
+                    content.append(TextContent(type="text", text=f"{label} URL: {url}"))
+                    continue
+                image_bytes += len(response.content)
+                content.append(TextContent(type="text", text=label))
+                content.append(ImageContent(
+                    type="image", data=base64.b64encode(response.content).decode("ascii"),
+                    mimeType=mime_type))
+            except ChaoxingError:
+                content.append(TextContent(type="text", text=f"{label} URL: {url}"))
+
+    return CallToolResult(content=content, structuredContent=result)
 
 
 # ---- 登录 ----
@@ -185,6 +239,166 @@ def stop_studying() -> dict:
 
 # ---- 作业 ----
 
+_FORMAT_QUESTION = "题目提取后需要导出为 PDF 吗？选“否”会在对话中返回精简题目。"
+
+
+class QuestionExportChoice(BaseModel):
+    pdf: bool = Field(description="导出为 PDF")
+
+
+class QuizSource(BaseModel):
+    course_id: str
+    class_id: str
+    cpi: str
+    knowledge_id: str
+    jobid: str
+
+
+@mcp.tool()
+async def extract_questions(
+    ctx: Context,
+    page_url: str = "",
+    work_id: str = "",
+    quiz: QuizSource | None = None,
+    output: Literal["ask", "text", "pdf"] = "ask",
+    start: int = 1,
+    limit: int | None = None,
+) -> CallToolResult:
+    """提取学习通作业或章节测验网页的题目，保留题干、选项、配图和空数。
+
+    来源任选一种：学习通作答页 page_url（可附 work_id）、已列出的 work_id、
+    或 get_quizzes 返回的章节参数 quiz。start 是从 1 开始的题号，可用 limit 分批取题；
+    默认文本每批最多 20 题，PDF 导出剩余全部题目。
+    用户已选格式时直接传 text 或 pdf。否则用 ask 请求选择；若收到 needs_user_choice，
+    先把 question 问给用户，再按其回答重调本工具。PDF 模式只返回路径、资源链接和摘要。
+    """
+    if (not page_url and not work_id and quiz is None) or (quiz and (page_url or work_id)):
+        return _question_error("请提供作业网页链接、作业 ID 或章节测验参数")
+    if start < 1 or (limit is not None and limit < 1):
+        return _question_error("start 和 limit 必须为正整数")
+    if output == "ask":
+        output = await _ask_export_format(ctx)
+        if output == "cancel":
+            return CallToolResult(content=[_question_json({"status": "cancelled"})])
+        if output is None:
+            return CallToolResult(content=[_question_json({
+                "status": "needs_user_choice", "question": _FORMAT_QUESTION,
+                "choices": {"pdf": "是，导出 PDF", "text": "否，返回精简题目"},
+            })])
+    result = await asyncio.to_thread(
+        _extract_questions, page_url, work_id, quiz, output, start, limit)
+    return _question_error(result["error"]) if isinstance(result, dict) else result
+
+
+async def _ask_export_format(ctx):
+    params = ctx.session.client_params
+    capability = params.capabilities.elicitation if params else None
+    # Earlier MCP clients advertised an empty object for form support.
+    if capability is None or (capability.form is None and capability.url is not None):
+        return None
+    try:
+        choice = await ctx.elicit(_FORMAT_QUESTION, QuestionExportChoice)
+    except McpError:
+        return None
+    if choice.action == "cancel":
+        return "cancel"
+    return "pdf" if choice.action == "accept" and choice.data.pdf else "text"
+
+
+@_guard
+def _extract_questions(page_url, work_id, quiz, output, start, limit):
+    client = get_client()
+    client.ensure_login()
+    if quiz:
+        source = work.fetch_quiz_questions(client, quiz.course_id, quiz.class_id, quiz.cpi,
+                                           quiz.knowledge_id, quiz.jobid, with_content=True)
+    else:
+        source = work.fetch_homework(client, work_id, page_url, with_content=True)
+    questions = source["questions"]
+    if start > len(questions):
+        return {"error": f"起始题号超出范围，本页共有 {len(questions)} 题"}
+    count = limit if limit is not None else (len(questions) if output == "pdf" else 20)
+    selected = [{**question, "number": index}
+                for index, question in enumerate(questions[start - 1:start - 1 + count], start)]
+    last = selected[-1]["number"]
+    title = source.get("name") or "学习通题目"
+    summary = {"format": output, "title": title, "total": len(questions),
+               "count": len(selected), "from": start, "to": last}
+    summary.update({key: source[key] for key in ("work_id", "jobid") if source.get(key)})
+    if last < len(questions):
+        summary["next_start"] = last + 1
+
+    if output == "pdf":
+        from .question_pdf import write_pdf
+
+        path, missing = write_pdf(title, selected, QuestionImages(
+            client, count=80, budget=32 * 1024 * 1024))
+        uri = f"questions-pdf://export/{path.stem.removeprefix('questions-')}"
+        summary.update(pdf_path=str(path), unavailable_images=missing)
+        return CallToolResult(content=[
+            _question_json(summary),
+            ResourceLink(type="resource_link", name=path.name, uri=uri,
+                         mimeType="application/pdf", title=title),
+        ])
+
+    assets = QuestionImages(client, count=12, budget=8 * 1024 * 1024)
+    compact = []
+    images = []
+    attached = {}
+    for question in selected:
+        item = {key: question[key] for key in ("number", "id", "type_name")}
+        if question["blank_count"]:
+            item["blanks"] = question["blank_count"]
+        stem, *options = number_parts(question)
+        item["stem"] = parts_as_text(stem)
+        if options:
+            item["options"] = [parts_as_text(parts) for parts in options]
+        missing = []
+        for parts in [stem, *options]:
+            for part in parts:
+                if isinstance(part, str):
+                    continue
+                number, info = part
+                url = info["url"]
+                if url in attached:
+                    item.setdefault("image_refs", {})[number] = attached[url]
+                    continue
+                data = assets.get(url)
+                if data:
+                    attached[url] = {"number": question["number"], "image": number}
+                    label = f"第 {question['number']} 题 · 图 {number}"
+                    if info["alt"]:
+                        label += f" · {info['alt']}"
+                    images.extend((TextContent(type="text", text=label),
+                                   ImageContent(type="image", mimeType="image/png",
+                                                data=base64.b64encode(data).decode("ascii"))))
+                else:
+                    missing.append({"image": number, "alt": info["alt"]})
+        if missing:
+            item["unavailable_images"] = missing
+        compact.append(item)
+    summary["questions"] = compact
+    return CallToolResult(content=[_question_json(summary), *images])
+
+
+def _question_json(result: dict) -> TextContent:
+    return TextContent(type="text", text=json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+
+
+def _question_error(message: str) -> CallToolResult:
+    return CallToolResult(content=[_question_json({"error": message})], isError=True)
+
+
+@mcp.resource("questions-pdf://export/{export_id}", mime_type="application/pdf")
+def read_questions_pdf(export_id: str) -> bytes:
+    """读取 extract_questions 生成的 PDF。"""
+    from .question_pdf import EXPORT_DIR
+
+    if not re.fullmatch(r"[0-9a-f]{32}", export_id):
+        raise ValueError("PDF 导出编号无效")
+    return (EXPORT_DIR / f"questions-{export_id}.pdf").read_bytes()
+
+
 @mcp.tool()
 @_guard
 def get_homeworks(course_id: str, class_id: str, cpi: str) -> Any:
@@ -197,13 +411,13 @@ def get_homeworks(course_id: str, class_id: str, cpi: str) -> Any:
 @mcp.tool()
 @_guard
 def get_homework(work_id: str, detail_url: str = "") -> dict:
-    """获取一次作业的题目列表（题干/选项/题型）。
+    """获取一次作业的题目列表（题干/选项/题型）；题目图片会作为图像内容附加。
     题型代码：{}。拿到题目后在对话中作答，再用 save_homework 暂存，
     最后在学习通 App/网页中人工核对并提交。""".format(
         QUESTION_TYPE_NAMES)
     client = get_client()
     client.ensure_login()
-    return work.fetch_homework(client, work_id, detail_url)
+    return _with_question_images(client, work.fetch_homework(client, work_id, detail_url))
 
 
 @mcp.tool()
@@ -241,8 +455,9 @@ def get_quiz_questions(course_id: str, class_id: str, cpi: str,
     本系统不支持自动提交——暂存后提醒用户在学习通里人工核对并手动提交。"""
     client = get_client()
     client.ensure_login()
-    return work.fetch_quiz_questions(client, course_id, class_id, cpi,
-                                     knowledge_id, jobid)
+    result = work.fetch_quiz_questions(client, course_id, class_id, cpi,
+                                       knowledge_id, jobid)
+    return _with_question_images(client, result)
 
 
 @mcp.tool()

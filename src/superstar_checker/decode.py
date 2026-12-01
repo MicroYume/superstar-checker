@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 from bs4 import BeautifulSoup
 
 from . import secret_font
+from .question_content import image_reference, read_parts
 
 # 题型代码（页面 data 属性原始值）：0单选 1多选 2简答(问答) 3判断 4填空 5名词解释
 # 6论述 7计算 8其他 9分录 10资料 11连线 14完形填空 15阅读理解
@@ -193,8 +194,8 @@ def parse_work_list(html: str) -> list[dict]:
     return works
 
 
-def parse_work_page(html: str) -> dict:
-    """解析作业作答页：表单隐藏字段 + action + 题目列表（自动解字体反爬）。"""
+def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False) -> dict:
+    """解析作答页，同时保留题目图片和多空编辑器字段映射。"""
     soup = BeautifulSoup(html, "html.parser")
     dst_fontmap = None
     if secret_font.is_encrypted_page(html):
@@ -235,34 +236,84 @@ def parse_work_page(html: str) -> dict:
                 hidden[name] = inp.get("value", "")
 
     questions = []
+    answer_fields = {}
     for block in soup.select("div.singleQuesId") or soup.select("div.questionLi"):
         outer_data = block.get("data", "")  # 题目 id
         timu = block.select_one("div.TiMu") or block.select_one("div.Cy_TItle")
         qtype = ""
         if timu and timu.get("data"):
             qtype = str(timu.get("data")).split(",")[0].strip()
-        title_el = block.select_one("div.Zy_TItle") or block.select_one("div.Cy_TItle") or timu
+        review_title = block.select_one(".mark_name .qtContent")
+        title_el = block.select_one(".Zy_TItle, .mark_name .qtContent") or timu
         title = _clean(title_el.get_text(" ", strip=True) if title_el
                        else block.get_text(" ", strip=True))
+        answer_input = block.find("input", id=re.compile(r"^answertype"))
+        if answer_input and not qtype:
+            qtype = answer_input.get("value", "")
+        if review_title is not None:
+            badge = block.select_one(".mark_name .colorShallow")
+            type_label = badge.get_text(strip=True).strip("()（）").removesuffix("题") if badge else ""
+            if not qtype:
+                qtype = next((code for code, name in QUESTION_TYPE_NAMES.items() if name == type_label), "")
         options = []
-        for li in block.select("ul > li") or block.select(".answerBg"):
+        option_nodes = block.select("ul.Zy_ulTop > li, .mark_letter > li") or block.select(".answerBg")
+        if not option_nodes and qtype in ("0", "1", "3"):
+            option_nodes = [li for li in block.select("ul:not(.Zy_ulTk) > li")
+                            if title_el is None or title_el not in li.parents]
+        for li in option_nodes:
             text = li.get("aria-label") or li.get_text(" ", strip=True)
             text = _clean(text)
             # 页面 UI 拼在选项后面的冗余字样
             text = re.sub(r"(选择|正确答案)$", "", text).strip()
             if text:
                 options.append(text)
-        answer_input = block.find("input", id=re.compile(r"^answertype"))
-        if answer_input and not qtype:
-            qtype = answer_input.get("value", "")
-        questions.append({
+        editor_pattern = re.compile(
+            rf"^answerEditor{re.escape(outer_data)}(\d+)$")
+        editors = []
+        for editor in block.find_all(attrs={"id": editor_pattern}):
+            match = editor_pattern.fullmatch(editor.get("id", ""))
+            field_name = editor.get("name") or editor.get("id")
+            if match and field_name:
+                editors.append((int(match.group(1)), field_name))
+        editors.sort()
+        field_names = [name for _, name in editors]
+        if field_names:
+            answer_fields[outer_data] = field_names
+
+        images = []
+        seen_images = set()
+        for image in block.find_all("img"):
+            if review_title is not None and review_title not in image.parents and not any(
+                    option in image.parents for option in option_nodes):
+                continue
+            ref = image_reference(image, base_url, _clean)
+            if ref and ref["url"] not in seen_images:
+                seen_images.add(ref["url"])
+                images.append(ref)
+        question = {
             "id": outer_data,
             "type": qtype,
-            "type_name": QUESTION_TYPE_NAMES.get(qtype, f"未知({qtype})"),
+            "type_name": "填空" if field_names else
+                QUESTION_TYPE_NAMES.get(qtype, f"未知({qtype})"),
             "title": title,
+            "title_html": title_el.decode_contents() if title_el else "",
+            "images": images,
+            "blank_count": len(field_names),
             "options": options,
-        })
-    return {"action": action, "hidden": hidden, "questions": questions}
+        }
+        if with_content:
+            question["stem"] = read_parts(
+                title_el or block, base_url, _clean, skip_options=title_el is None)
+            question["choices"] = [
+                read_parts(option, base_url, _clean)
+                or [_clean(str(option.get("aria-label") or ""))]
+                for option in option_nodes
+            ]
+        questions.append(question)
+    page_title = soup.select_one(".workTitle, .work-title, .ceyan_name h3, h2.mark_title") or soup.title
+    return {"action": action, "hidden": hidden, "questions": questions,
+            "name": _clean(page_title.get_text(" ", strip=True)) if page_title else "",
+            "answer_fields": answer_fields}
 
 
 def parse_work_score(html: str) -> dict:
