@@ -4,7 +4,6 @@ import asyncio
 import base64
 import functools
 import json
-import re
 from typing import Any, Literal
 
 from mcp.server.fastmcp import Context, FastMCP
@@ -12,7 +11,8 @@ from mcp import McpError
 from mcp.types import CallToolResult, ImageContent, ResourceLink, TextContent
 from pydantic import BaseModel, Field
 
-from . import materials, notice, session_store, study, todos, work
+from . import materials, notice, question_markdown, session_store, study, todos, work
+from .export_files import find_export
 from .client import ChaoxingClient, ChaoxingError
 from .decode import QUESTION_TYPE_NAMES
 from .question_export import QuestionImages, number_parts, parts_as_text
@@ -25,10 +25,13 @@ mcp = FastMCP(
         "start_studying（后台按真实时长刷视频，study_status 查进度，stop_studying 停止）/"
         "study_chapter（文档打卡）/ (get_quizzes → get_quiz_questions → save_homework 测验) / "
         "get_inbox_folders + get_inbox_notices（收件箱作业通知整理）。"
-        "用户要求提取网页题目时用 extract_questions。若用户未指定格式，"
-        "先让用户选择是否导出 PDF；若工具返回 needs_user_choice，把 question 问给用户，"
-        "并在得到回答后用同一来源重调，指定 output=pdf 或 text。"
-        "用户只要求导出时，给出 PDF 路径，无须读取文件再复述题目。"
+        "用户要求提取网页题目时用 extract_questions。"
+        "用户问能否导出时，提供离线 HTML、PDF、Markdown（需视觉核对）和对话查看。"
+        "默认用老师的作业名。用户指定命名规则时将按该规则得到的文件名传给 filename。"
+        "Markdown 仅在你能看图时传 can_review_images=true；写出后必须调用 review_question_markdown，"
+        "逐批比对原选项、图片及成稿，根据实际所见反馈。只在 verified 后告知已核对。"
+        "未指定格式时使用 ask；若返回 needs_user_choice，把 question 问给用户，"
+        "选定后用同一来源和所选 output 重调。文件导出完成后给出文件入口。"
         "查询待办用 get_todos，按 next 读完各批。错题本用 export_mistakes。"
         "答题后调用 save_homework 仅暂存，按 verification 报告未写入或无法核对的题号和空号，勿自动重发。"
         "检查某题的配图或漏填问题时用 diagnose_homework，只转发 report 内的文字。"
@@ -235,11 +238,14 @@ def stop_studying() -> dict:
 
 # ---- 作业 ----
 
-_FORMAT_QUESTION = "题目提取后需要导出为 PDF 吗？选“否”会在对话中返回精简题目。"
+_EXPORT_FORMATS = {"html": "HTML 网页（可离线打开、打印）", "pdf": "PDF 文件",
+                   "md": "Markdown 文件（需要 AI 看图核对）", "text": "在对话中查看"}
+_FORMAT_QUESTION = "你想导出 HTML、PDF、Markdown（需要 AI 看图核对），还是在对话中查看？"
 
 
 class QuestionExportChoice(BaseModel):
-    pdf: bool = Field(description="导出为 PDF")
+    output: str = Field(title="题目格式", description=_FORMAT_QUESTION,
+                        json_schema_extra={"enum": list(_EXPORT_FORMATS.values())})
 
 
 class QuizSource(BaseModel):
@@ -256,17 +262,20 @@ async def extract_questions(
     page_url: str = "",
     work_id: str = "",
     quiz: QuizSource | None = None,
-    output: Literal["ask", "text", "pdf"] = "ask",
+    output: Literal["ask", "text", "pdf", "html", "md"] = "ask",
     start: int = 1,
     limit: int | None = None,
+    filename: str = "",
+    can_review_images: bool = False,
 ) -> CallToolResult:
     """提取学习通作业或章节测验网页的题目，保留题干、选项、配图和空数。
 
     来源任选一种：学习通作答页 page_url（可附 work_id）、已列出的 work_id、
     或 get_quizzes 返回的章节参数 quiz。start 是从 1 开始的题号，可用 limit 分批取题；
-    默认文本每批最多 20 题，PDF 导出剩余全部题目。
-    用户已选格式时直接传 text 或 pdf。否则用 ask 请求选择；若收到 needs_user_choice，
-    先把 question 问给用户，再按其回答重调本工具。PDF 模式只返回路径、资源链接和摘要。
+    默认文本每批最多 20 题，文件默认导出剩余全部题目。filename 默认为老师的作业名；
+    用户有自己的命名规则时传计算好的文件名。md 模式需要调用方有视觉能力并在导出后分批核对。
+    已选格式时直接传 html、pdf、md 或 text。否则用 ask 请求选择；若收到 needs_user_choice，
+    先把 question 问给用户，再按其回答重调本工具。文件模式返回路径、资源链接和摘要。
     """
     if (not page_url and not work_id and quiz is None) or (quiz and (page_url or work_id)):
         return _question_error("请提供作业网页链接、作业 ID 或章节测验参数")
@@ -279,10 +288,13 @@ async def extract_questions(
         if output is None:
             return CallToolResult(content=[_question_json({
                 "status": "needs_user_choice", "question": _FORMAT_QUESTION,
-                "choices": {"pdf": "是，导出 PDF", "text": "否，返回精简题目"},
+                "choices": _EXPORT_FORMATS,
             })])
+    if output == "md" and not can_review_images:
+        return CallToolResult(content=[_question_json({"status": "vision_required",
+            "message": "Markdown 需要能看图的 AI。若当前模型具备视觉能力，请传 output=md、can_review_images=true 重试。"})])
     result = await asyncio.to_thread(
-        _extract_questions, page_url, work_id, quiz, output, start, limit)
+        _extract_questions, page_url, work_id, quiz, output, start, limit, filename)
     return _question_error(result["error"]) if isinstance(result, dict) else result
 
 
@@ -296,13 +308,13 @@ async def _ask_export_format(ctx):
         choice = await ctx.elicit(_FORMAT_QUESTION, QuestionExportChoice)
     except McpError:
         return None
-    if choice.action == "cancel":
+    if choice.action in ("cancel", "decline"):
         return "cancel"
-    return "pdf" if choice.action == "accept" and choice.data.pdf else "text"
+    return next((key for key, label in _EXPORT_FORMATS.items() if choice.data.output == label), None)
 
 
 @_guard
-def _extract_questions(page_url, work_id, quiz, output, start, limit):
+def _extract_questions(page_url, work_id, quiz, output, start, limit, filename=""):
     client = get_client()
     client.ensure_login()
     if quiz:
@@ -313,7 +325,7 @@ def _extract_questions(page_url, work_id, quiz, output, start, limit):
     questions = source["questions"]
     if start > len(questions):
         return {"error": f"起始题号超出范围，本页共有 {len(questions)} 题"}
-    count = limit if limit is not None else (len(questions) if output == "pdf" else 20)
+    count = limit if limit is not None else (20 if output == "text" else len(questions))
     selected = [{**question, "number": index}
                 for index, question in enumerate(questions[start - 1:start - 1 + count], start)]
     last = selected[-1]["number"]
@@ -324,17 +336,28 @@ def _extract_questions(page_url, work_id, quiz, output, start, limit):
     if last < len(questions):
         summary["next_start"] = last + 1
 
-    if output == "pdf":
-        from .question_pdf import write_pdf
-
-        path, missing = write_pdf(title, selected, QuestionImages(
-            client, count=80, budget=32 * 1024 * 1024))
-        uri = f"questions-pdf://export/{path.stem.removeprefix('questions-')}"
-        summary.update(pdf_path=str(path), unavailable_images=missing)
+    if output != "text":
+        assets = QuestionImages(client, count=80, budget=32 * 1024 * 1024)
+        if output == "md":
+            path, missing, status, issues = question_markdown.write_markdown(title, selected, assets, filename)
+            summary.update(review_status=status, issues=issues, export_id=path.parent.name,
+                           next_tool="review_question_markdown", cursor=0)
+            mime = "text/markdown"
+        elif output == "html":
+            from .question_html import write_html as writer
+            path, missing = writer(title, selected, assets, filename)
+            mime = "text/html"
+        else:
+            from .question_pdf import write_pdf as writer
+            path, missing = writer(title, selected, assets, filename)
+            mime = "application/pdf"
+        uri = f"questions-{output}://export/{path.parent.name}"
+        summary[f"{output}_path"] = str(path)
+        summary["unavailable_images"] = missing
         return CallToolResult(content=[
             _question_json(summary),
             ResourceLink(type="resource_link", name=path.name, uri=uri,
-                         mimeType="application/pdf", title=title),
+                         mimeType=mime, title=title),
         ])
 
     assets = QuestionImages(client, count=12, budget=8 * 1024 * 1024)
@@ -390,9 +413,29 @@ def read_questions_pdf(export_id: str) -> bytes:
     """读取 extract_questions 生成的 PDF。"""
     from .question_pdf import EXPORT_DIR
 
-    if not re.fullmatch(r"[0-9a-f]{32}", export_id):
-        raise ValueError("PDF 导出编号无效")
-    return (EXPORT_DIR / f"questions-{export_id}.pdf").read_bytes()
+    return find_export(EXPORT_DIR, export_id, "pdf").read_bytes()
+
+
+@mcp.resource("questions-html://export/{export_id}", mime_type="text/html")
+def read_questions_html(export_id: str) -> str:
+    """读取已导出的离线题目网页。"""
+    from .question_html import EXPORT_DIR
+
+    return find_export(EXPORT_DIR, export_id, "html").read_text(encoding="utf-8")
+
+
+@mcp.resource("questions-md://export/{export_id}", mime_type="text/markdown")
+def read_questions_md(export_id: str) -> str:
+    return find_export(question_markdown.EXPORT_DIR, export_id, "md").read_text(encoding="utf-8")
+
+
+@mcp.tool()
+def review_question_markdown(export_id: str, cursor: int = 0,
+                             verdict: Literal["read", "matched", "mismatch", "unreadable"] = "read") -> CallToolResult:
+    """读取某次导出的原选项和实际 Markdown。需能看图的 AI 逐批核对。
+    首次传 read。按回包 cursor 汇报刚看过的一批；matched 会返回下一批或最终状态。
+    看不清、原图太小或无法判断时传 unreadable。"""
+    return question_markdown.review(export_id, cursor, verdict)
 
 
 @mcp.tool()

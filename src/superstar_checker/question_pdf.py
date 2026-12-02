@@ -4,7 +4,6 @@ import os
 import threading
 from io import BytesIO
 from pathlib import Path
-from uuid import uuid4
 from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
@@ -17,6 +16,8 @@ from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer
 
 from .question_export import QuestionImages, number_parts
 from .session_store import STORE_DIR
+from .export_files import export_path
+from .question_content import labeled_choices
 
 
 EXPORT_DIR = STORE_DIR / "exports"
@@ -78,10 +79,8 @@ def _body(parts, style, muted, images: QuestionImages, width: float):
     return flow, unavailable
 
 
-def write_pdf(title: str, questions: list[dict], images: QuestionImages) -> tuple[Path, int]:
+def write_pdf(title: str, questions: list[dict], images: QuestionImages, filename="") -> tuple[Path, int]:
     """先在内存排版，写完后再公布文件路径。"""
-    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-    path = EXPORT_DIR / f"questions-{uuid4().hex}.pdf"
     buffer = BytesIO()
     for question in questions:
         for parts in number_parts(question):
@@ -90,6 +89,7 @@ def write_pdf(title: str, questions: list[dict], images: QuestionImages) -> tupl
                     images.get(part[1]["url"])
     with _FONT_LOCK:
         unavailable = _render(buffer, title, questions, images)
+    path = export_path(EXPORT_DIR, title, "pdf", filename)
     with path.open("xb") as handle:
         handle.write(buffer.getvalue())
     return path, unavailable
@@ -116,12 +116,8 @@ def _render(buffer, title, questions, images):
         if question["id"]:
             label += f' · ID {question["id"]}'
         story.append(_paragraph(label, header))
-        for index, parts in enumerate(number_parts(question)):
-            if index:
-                option_label = chr(64 + index) if index <= 26 else str(index)
-                prefixes = tuple(option_label + mark for mark in (".", "．", "、", " "))
-                if not (parts and isinstance(parts[0], str) and parts[0].startswith(prefixes)):
-                    parts.insert(0, f"{option_label}.")
+        choices = [[label + ".", *body] for label, body, _ in labeled_choices(question)]
+        for index, parts in enumerate(number_parts({**question, "choices": choices})):
             step, unavailable = _body(parts, option if index else base, muted, images, doc.width - 20)
             story.extend(step)
             missing += unavailable

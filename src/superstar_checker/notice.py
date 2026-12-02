@@ -11,6 +11,7 @@
 """
 
 import json
+from urllib.parse import urljoin
 
 from .client import ChaoxingError, ChaoxingClient
 
@@ -102,6 +103,8 @@ def _parse_notice(item: dict) -> dict:
                     from . import work as _work
                     _work._LIST_CACHE.setdefault(str(web["examOrWorkId"]),
                                                  web["url"])
+                    if web.get("title"):
+                        _work._WORK_TITLES.setdefault(urljoin(_work.MOOC1, web["url"]), web["title"])
                 return base
         except (ValueError, TypeError, KeyError):
             pass

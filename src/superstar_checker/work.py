@@ -21,6 +21,7 @@ _PAGE_LIMIT = 6 * 1024 * 1024
 _WORK_CACHE: dict[str, dict] = {}
 # work_id -> 详情页 URL（来自列表）
 _LIST_CACHE: dict[str, str] = {}
+_WORK_TITLES: dict[str, str] = {}  # 按详情链接区分同编号的班级作业。
 # (course_id, class_id) -> 已扫描的章节测验列表（增量缓存）
 _QUIZ_CACHE: dict[tuple, list[dict]] = {}
 _QUIZ_SCANNED: dict[tuple, set] = {}
@@ -30,6 +31,7 @@ def clear_caches() -> None:
     """清除与当前登录账号绑定的作业、通知和测验缓存。"""
     _WORK_CACHE.clear()
     _LIST_CACHE.clear()
+    _WORK_TITLES.clear()
     _QUIZ_CACHE.clear()
     _QUIZ_SCANNED.clear()
     from .todos import clear_scans
@@ -76,6 +78,8 @@ def list_homeworks(client: ChaoxingClient, course_id, clazz_id, cpi, *, page: in
     for w in works:
         if w["work_id"] and w["detail_url"]:
             _LIST_CACHE[w["work_id"]] = w["detail_url"]
+            if w["title"]:
+                _WORK_TITLES[urljoin(MOOC1, w["detail_url"])] = w["title"]
     return works
 
 
@@ -109,6 +113,25 @@ def _work_id_from_url(url: str) -> str:
     return query.get("workid", "")
 
 
+def _assignment_name(parsed, page_url, final_url, work_id):
+    if parsed["assignment_title"]:
+        return parsed["assignment_title"]
+    for url in (page_url, final_url):
+        if title := _WORK_TITLES.get(url):
+            return title
+    # 通知跳转后链接可能已经不同。同一作业号只在已知标题唯一时复用。
+    titles = {name for url, name in _WORK_TITLES.items()
+              if work_id and (_work_id_from_url(url) == work_id or url == _LIST_CACHE.get(work_id))}
+    if len(titles) == 1:
+        return titles.pop()
+    return _page_name(parsed)
+
+
+def _page_name(parsed):
+    name = parsed["name"]
+    return "" if name in {"学习通", "超星学习通", "作业详情", "作业列表", "章节测验", "作业"} else name
+
+
 def fetch_homework(client: ChaoxingClient, work_id: str,
                    detail_url: str = "", *, with_content: bool = False) -> dict:
     """抓取题目并缓存作答页表单状态（提交时回填用）。"""
@@ -127,7 +150,7 @@ def fetch_homework(client: ChaoxingClient, work_id: str,
         _remember_page(actual_id, parsed, resp)
     result = {"work_id": actual_id, "questions": parsed["questions"]}
     if with_content:
-        result["name"] = parsed["name"]
+        result["name"] = _assignment_name(parsed, page_url, str(resp.url), actual_id)
     return result
 
 
@@ -409,7 +432,8 @@ def fetch_quiz_questions(client: ChaoxingClient, course_id, clazz_id, cpi,
     if parsed["action"] or not with_content:
         _remember_page(jobid, parsed, resp, kind="quiz")
     return {"knowledge_id": knowledge_id, "jobid": jobid,
-            "name": (att.get("property") or {}).get("name") or "",
+            "name": parsed["assignment_title"] or (att.get("property") or {}).get("name")
+                    or (att.get("property") or {}).get("title") or _page_name(parsed),
             "questions": parsed["questions"]}
 
 

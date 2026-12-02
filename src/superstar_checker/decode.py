@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 from bs4 import BeautifulSoup
 
 from . import secret_font
-from .question_content import image_reference, read_parts
+from .question_content import image_reference, read_parts, source_evidence
 
 # 题型代码（页面 data 属性原始值）：0单选 1多选 2简答(问答) 3判断 4填空 5名词解释
 # 6论述 7计算 8其他 9分录 10资料 11连线 14完形填空 15阅读理解
@@ -267,10 +267,18 @@ def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False
             if not qtype:
                 qtype = next((code for code, name in QUESTION_TYPE_NAMES.items() if name == type_label), "")
         options = []
-        option_nodes = block.select("ul.Zy_ulTop > li, .mark_letter > li") or block.select(".answerBg")
-        if not option_nodes and qtype in ("0", "1", "3"):
-            option_nodes = [li for li in block.select("ul:not(.Zy_ulTk) > li")
-                            if title_el is None or title_el not in li.parents]
+        option_selector = "ul.Zy_ulTop > li, .mark_letter > li"
+        if qtype in ("0", "1", "3") and not block.select_one(option_selector):
+            option_selector = "ul:not(.Zy_ulTk) > li"
+        option_nodes = block.select(f"{option_selector}, .answerBg")
+        if option_selector.startswith("ul:not") and title_el is not timu and title_el is not None:
+            option_nodes = [node for node in option_nodes if title_el not in node.parents]
+        # 一些页面把 answerBg 放在 li 内，另一些直接用它表示独立选项。
+        if option_nodes:
+            nodes = {id(node) for node in option_nodes}
+            option_nodes = [node for node in option_nodes
+                            if (node.name == "li" or not node.select_one(option_selector))
+                            and not any(id(p) in nodes and p.name == "li" for p in node.parents)]
         for li in option_nodes:
             text = li.get("aria-label") or li.get_text(" ", strip=True)
             text = _clean(text)
@@ -319,16 +327,21 @@ def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False
         if with_content:
             question["stem"] = read_parts(
                 title_el or block, base_url, _clean, skip_options=title_el is None,
-                keep_missing_images=keep_missing_images)
+                keep_missing_images=keep_missing_images, rich_math=True, excluded=option_nodes)
             question["choices"] = [
-                read_parts(option, base_url, _clean, keep_missing_images=keep_missing_images)
+                read_parts(option, base_url, _clean, keep_missing_images=keep_missing_images, rich_math=True)
                 or [_clean(str(option.get("aria-label") or ""))]
                 for option in option_nodes
             ]
+            question["stem_evidence"] = source_evidence(title_el or block, base_url, _clean, excluded=option_nodes)
+            question["choice_evidence"] = [source_evidence(node, base_url, _clean, option=True)
+                                           for node in option_nodes]
         questions.append(question)
-    page_title = soup.select_one(".workTitle, .work-title, .ceyan_name h3, h2.mark_title") or soup.title
+    heading = soup.select_one(".workTitle, .work-title, .ceyan_name h3, h2.mark_title")
+    page_title = heading or soup.title
     return {"action": action, "hidden": hidden, "questions": questions,
             "name": _clean(page_title.get_text(" ", strip=True)) if page_title else "",
+            "assignment_title": _clean(heading.get_text(" ", strip=True)) if heading else "",
             "answer_fields": answer_fields}
 
 

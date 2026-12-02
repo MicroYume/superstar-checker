@@ -74,6 +74,8 @@ def number_parts(question: dict):
         for part in parts:
             if isinstance(part, str):
                 numbered.append(part)
+            elif "text" in part:
+                numbered.append(part["text"])
             else:
                 number += 1
                 numbered.append((number, part))
