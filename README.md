@@ -190,6 +190,10 @@ MCP 进程里没有有效会话时，任何工具的报错都会**自带可执�
 登录成功后 MCP 进程会自动从磁盘恢复会话（`ensure_login` 内置 reload），无需重启。
 AI 也可主动调用 `login_guide` / `login_status` 工具获取这条命令和操作步骤。
 
+## 贡献者
+
+MicroYume 维护本项目。OpenAI Codex 协助开发了作业导出和 Markdown 选项复核功能。
+
 ## 许可证
 
 项目采用 [MIT 许可证](LICENSE)。字体解码和映射表的上游来源见 [第三方声明](THIRD_PARTY_NOTICES.md)。
