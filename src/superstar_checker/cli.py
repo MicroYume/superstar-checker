@@ -106,6 +106,13 @@ def main() -> None:
         p.add_argument("cpi")
 
     p = sub.add_parser("courses", help="课程列表")
+    p = sub.add_parser("todos", help="汇总跨课程待办")
+    p.add_argument("--due-from", default="")
+    p.add_argument("--due-to", default="")
+    p = sub.add_parser("export-mistakes", help="将一份已批阅作业的错题导出为 Markdown")
+    add_course_args(p)
+    p.add_argument("work_id")
+    p.add_argument("--work-answer-id", default="")
     p = sub.add_parser("chapters", help="章节树")
     add_course_args(p)
     p = sub.add_parser("study", help="刷章节的文档/阅读任务（视频请用 study-start）")
@@ -136,10 +143,20 @@ def main() -> None:
     p = sub.add_parser("homework", help="抓取题目")
     p.add_argument("work_id")
     p.add_argument("detail_url", nargs="?", default="")
+    p = sub.add_parser("diagnose-homework", help="按题号生成可转发的问题报告")
+    p.add_argument("detail_url", help="学习通作业详情链接")
+    p.add_argument("--question", type=int, default=1, help="题号，从 1 开始")
 
     args = parser.parse_args()
 
     from .client import ChaoxingClient, ChaoxingError
+    if args.cmd == "diagnose-homework":
+        from .work import diagnose_homework
+        result = diagnose_homework(ChaoxingClient, "", args.question, args.detail_url)
+        if "error" in result:
+            parser.exit(1, result["error"] + "\n")
+        print(result["report"])
+        return
     client = ChaoxingClient()
     try:
         if args.cmd == "login":
@@ -167,10 +184,20 @@ def main() -> None:
                     "valid": client.check_login() if client.has_session() else False,
                     "uid": client.uid})
         elif args.cmd == "courses":
-            from .decode import parse_courses
-            resp = client.follow("https://mooc1-api.chaoxing.com/mycourse/backclazzdata",
-                                 params={"view": "json", "rss": "1"})
-            _print(parse_courses(resp.json()))
+            from .work import list_courses
+            _print(list_courses(client))
+        elif args.cmd == "todos":
+            from .todos import list_todos
+            client.ensure_login()
+            result = list_todos(client, due_from=args.due_from, due_to=args.due_to)
+            while result["next"]:
+                result = list_todos(client, cursor=result["next"])
+            _print(result)
+        elif args.cmd == "export-mistakes":
+            from .work import get_homework_score
+            client.ensure_login()
+            _print(get_homework_score(client, args.course_id, args.class_id, args.cpi,
+                                      args.work_id, args.work_answer_id, for_notebook=True))
         elif args.cmd == "chapters":
             from .study import fetch_chapters
             _print(fetch_chapters(client, args.course_id, args.class_id, args.cpi))

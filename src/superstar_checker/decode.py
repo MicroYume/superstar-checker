@@ -194,9 +194,7 @@ def parse_work_list(html: str) -> list[dict]:
     return works
 
 
-def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False) -> dict:
-    """解析作答页，同时保留题目图片和多空编辑器字段映射。"""
-    soup = BeautifulSoup(html, "html.parser")
+def page_text_cleaner(html):
     dst_fontmap = None
     if secret_font.is_encrypted_page(html):
         embedded = secret_font.extract_embedded_font(html)
@@ -212,6 +210,10 @@ def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False
             text = secret_font.decrypt(dst_fontmap, text)
         return text
 
+    return _clean
+
+
+def work_form(soup):
     # 选真正的作答提交表单：页面上可能有"题目纠错"等无关表单，
     # 以 action 含 addStudentWorkNew / 表单内含答案输入为准，都未命中再退回首表单
     form = None
@@ -235,6 +237,15 @@ def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False
             if name:
                 hidden[name] = inp.get("value", "")
 
+    return action, hidden
+
+
+def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False,
+                    keep_missing_images: bool = False) -> dict:
+    """解析作答页，同时保留题目图片和多空编辑器字段映射。"""
+    soup = BeautifulSoup(html, "html.parser")
+    _clean = page_text_cleaner(html)
+    action, hidden = work_form(soup)
     questions = []
     answer_fields = {}
     for block in soup.select("div.singleQuesId") or soup.select("div.questionLi"):
@@ -279,6 +290,8 @@ def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False
         field_names = [name for _, name in editors]
         if field_names:
             answer_fields[outer_data] = field_names
+        size = hidden.get(f"tiankongsize{outer_data}", "")
+        declared = int(size) if re.fullmatch(r"[0-9]{1,4}", size) else 0
 
         images = []
         seen_images = set()
@@ -298,14 +311,17 @@ def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False
             "title": title,
             "title_html": title_el.decode_contents() if title_el else "",
             "images": images,
-            "blank_count": len(field_names),
+            "blank_count": declared or len(field_names),
             "options": options,
         }
+        if declared:
+            question["declared_blanks"] = declared
         if with_content:
             question["stem"] = read_parts(
-                title_el or block, base_url, _clean, skip_options=title_el is None)
+                title_el or block, base_url, _clean, skip_options=title_el is None,
+                keep_missing_images=keep_missing_images)
             question["choices"] = [
-                read_parts(option, base_url, _clean)
+                read_parts(option, base_url, _clean, keep_missing_images=keep_missing_images)
                 or [_clean(str(option.get("aria-label") or ""))]
                 for option in option_nodes
             ]

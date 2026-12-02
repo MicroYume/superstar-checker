@@ -12,7 +12,7 @@ from mcp import McpError
 from mcp.types import CallToolResult, ImageContent, ResourceLink, TextContent
 from pydantic import BaseModel, Field
 
-from . import materials, notice, session_store, study, work
+from . import materials, notice, session_store, study, todos, work
 from .client import ChaoxingClient, ChaoxingError
 from .decode import QUESTION_TYPE_NAMES
 from .question_export import QuestionImages, number_parts, parts_as_text
@@ -29,7 +29,9 @@ mcp = FastMCP(
         "先让用户选择是否导出 PDF；若工具返回 needs_user_choice，把 question 问给用户，"
         "并在得到回答后用同一来源重调，指定 output=pdf 或 text。"
         "用户只要求导出时，给出 PDF 路径，无须读取文件再复述题目。"
-        "答题规则：题目由你在对话中作答，作答后调用 save_homework 仅暂存。"
+        "查询待办用 get_todos，按 next 读完各批。错题本用 export_mistakes。"
+        "答题后调用 save_homework 仅暂存，按 verification 报告未写入或无法核对的题号和空号，勿自动重发。"
+        "检查某题的配图或漏填问题时用 diagnose_homework，只转发 report 内的文字。"
         "本系统【不支持自动提交】（风险控制，已禁用）：暂存后必须提醒用户在学习通"
         "App/网页中人工核对并手动提交。收件箱通知的 is_read 只代表通知已读，"
         "不代表作业已完成。"
@@ -170,13 +172,7 @@ def get_courses() -> Any:
     """获取课程列表（course_id/class_id/cpi 用于后续所有课程级工具）。"""
     client = get_client()
     client.ensure_login()
-    resp = client.follow("https://mooc1-api.chaoxing.com/mycourse/backclazzdata",
-                         params={"view": "json", "rss": "1"})
-    from .decode import parse_courses
-    body = resp.json()
-    if body.get("result") != 1:
-        return {"error": f"课程列表接口异常: {body.get('msg', body)}"}
-    return parse_courses(body)
+    return work.list_courses(client)
 
 
 @mcp.tool()
@@ -401,6 +397,17 @@ def read_questions_pdf(export_id: str) -> bytes:
 
 @mcp.tool()
 @_guard
+def get_todos(due_from: str = "", due_to: str = "", cursor: str = "") -> dict:
+    """汇总在读课程的作业、收件箱和章节测验。日期用 YYYY-MM-DD，缺截止时间者标为未知。
+    将 next 原样传给 cursor 继续，直到 complete。每次 items 是当前合并后的完整清单；
+    使用最后一份结果，分别列出待完成、待确认及截止时间未知项，并说明读取警告。"""
+    client = get_client()
+    client.ensure_login()
+    return todos.list_todos(client, due_from=due_from, due_to=due_to, cursor=cursor)
+
+
+@mcp.tool()
+@_guard
 def get_homeworks(course_id: str, class_id: str, cpi: str) -> Any:
     """获取课程的作业列表（work_id/title/状态/截止时间）。"""
     client = get_client()
@@ -422,14 +429,23 @@ def get_homework(work_id: str, detail_url: str = "") -> dict:
 
 @mcp.tool()
 @_guard
-def save_homework(work_id: str, answers: dict[str, str]) -> dict:
+def save_homework(work_id: str, answers: dict[str, str | list[str]]) -> dict:
     """仅暂存作业/测验答案（answers 形如 {"题目id": "答案"}：
-    单选 "A"；多选 "ABD"；判断 "true"/"false"；填空多空用 | 分隔；简答/论述给纯文本）。
-    出于风险控制本系统不支持自动提交：暂存后请提醒用户在学习通 App/网页中
-    人工核对答案并手动提交。调用前必须先 get_homework 或 get_quiz_questions。"""
+    单选 "A"，多选 "ABD"，判断 "true"/"false"，简答/论述给纯文本。
+    多空按顺序传字符串列表，如 ["|x|", "乙"]，兼容旧写法 "甲|乙"。
+    status=true 表示回读一致。verification.items 给出题号和空号，matched 一致、empty 为空、
+    different 不一致、unverifiable 无法核对。请用户在学习通核对并手动提交。先读取题目再暂存。"""
     client = get_client()
     client.ensure_login()
     return work.save_homework(client, work_id, answers)
+
+
+@mcp.tool()
+def diagnose_homework(work_id: str = "", question_number: int = 1, detail_url: str = "") -> dict:
+    """检查某道题的图片、编辑器和最近暂存回读结果，生成可转发的问题报告。
+    question_number 为从 1 开始的题号。传已读取的 work_id（章节测验用 jobid）
+    或作业详情链接 detail_url。只读检查，直接把 report 的文字给用户。"""
+    return work.diagnose_homework(get_client, work_id, question_number, detail_url)
 
 
 @mcp.tool()
@@ -469,6 +485,18 @@ def get_homework_score(course_id: str, class_id: str, cpi: str, work_id: str,
     client.ensure_login()
     return work.get_homework_score(client, course_id, class_id, cpi,
                                    work_id, work_answer_id)
+
+
+@mcp.tool()
+@_guard
+def export_mistakes(course_id: str, class_id: str, cpi: str, work_id: str,
+                    work_answer_id: str = "") -> dict:
+    """把一份已批阅作业中明确判错的题导出为本地 Markdown，含题图、本人和参考答案。
+    返回 markdown_path 和批阅分类计数。作业列表提供的 answer_id 可作为 work_answer_id。"""
+    client = get_client()
+    client.ensure_login()
+    return work.get_homework_score(client, course_id, class_id, cpi, work_id,
+                                   work_answer_id, for_notebook=True)
 
 
 # ---- 资料 ----

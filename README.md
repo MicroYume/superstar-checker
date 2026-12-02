@@ -40,15 +40,31 @@ python -m venv .venv
 | `get_inbox_folders` | **收件箱文件夹列表**（自建文件夹 + 各夹通知数/未读数） |
 | `get_inbox_notices` | **收件箱通知**（支持按文件夹名/关键字/未读过滤）。老师的作业/测验通知解析为结构化条目：作业名、课程/班级/作业 ID、发布时间、直达链接、已读状态；普通通知返回发件人+正文 |
 | `get_homeworks` | "作业"栏列表（标题/状态/截止时间；很多课程此处为空） |
+| `get_todos` | 汇总在读课程的作业栏、收件箱和章节测验，按截止时间排序，支持按日期范围查询 |
 | `get_quizzes` | **扫描章节测验**（本课程作业的实际存在形式，隐藏在章节任务点里，自带 enc 签名）。逐章扫描有增量缓存，量大时分批调用 |
 | `get_quiz_questions` | 查看章节测验题目（只读）。题干/选项已自动破解超星字体反爬，返回正常中文 |
 | `get_homework` | 抓取"作业"栏作业的题目（同样支持字体反爬解码） |
 | `extract_questions` | 提取作业或章节测验，返回精简题目或导出 PDF。用户未指定格式时会先询问 |
-| `save_homework` | **仅暂存**作业/测验答案（AI 在对话中作答后传入 `{题目id: 答案}`）。**本系统不支持自动提交**——暂存后请在学习通 App/网页人工核对并手动提交 |
+| `save_homework` | 暂存后重新打开草稿，逐题逐空核对。结果标出空白、不一致和无法读取的位置。正式提交仍由你在学习通完成 |
+| `diagnose_homework` | 按题号检查配图、填空框和最近一次暂存结果，生成可直接转发的问题报告 |
 | `get_homework_score` | 已批阅作业的得分与正确答案 |
+| `export_mistakes` | 将一份已批阅作业中明确判错的题导出成 Markdown，题图保存在同目录的 `images/` 中 |
 | `get_materials` | 章节附件（PPT/PDF/视频）下载直链 |
 
-答案格式：单选 `"A"`、多选 `"ABD"`、判断 `"true"/"false"`、填空多空用 `|` 分隔、简答/论述给纯文本。
+单选传 `"A"`，多选传 `"ABD"`，判断传 `"true"` 或 `"false"`，简答和论述传纯文本。多空题按页面顺序传列表，如 `{"q1": ["|x|", "电流"]}`。旧写法 `{"q1": "电压|电流"}` 也可用。答案本身含竖线时请用列表。
+
+## 作业暂存漏空、题图看不到时怎么查
+
+学习通可能显示暂存成功，但重新打开作业后，其中一空仍是空的。现在可以说「暂存这份作业，告诉我哪些空没存上」。工具会重新打开同一份草稿，逐空核对。比如一道题填了两个空，第二空回读为空时，结果会指出题号和「第 2 空为空」。若页面标明空数，少给一个答案会在发送前收到提示。
+
+`save_homework` 的 `platform_accepted` 记录平台回执，`status=true` 表示本次所有答案都已回读一致。每道题、每一空的结果见 `verification.items`。
+
+- **反馈问题**　说「检查这份作业的第 1 题，生成一份可以发给开发者的报告」。复制 `report` 里的文字即可。报告只列工具版本、题号、题型、图片读取情况和填空状态，省去手工删除账号、题目和答案的步骤。暂存后在同一个 MCP 进程里检查，还能看到上次发送的答案数量和逐空回读结果。重启后仍可检查当前页面。命令行用户可运行 `superstar-checker diagnose-homework "作业详情链接" --question 1`。
+
+## 汇总各门课的待办、复习已批阅的错题
+
+- **查待办**　说「查我本周要交的作业，把截止时间未知的另列」。`get_todos` 接受 `due_from`、`due_to`（YYYY-MM-DD，含首尾）。提交状态缺失时标为“待确认”。把返回的 `next` 原样传给 `cursor` 续查，直到 `complete=true`。以最后一批清单为准，同一项会随作业栏回报的状态更新。每个文件夹最多读取 20 页通知，每门课的作业栏最多读取 10 页，读取受限时结果会附上说明。
+- **导出错题**　说「把这份已批阅作业的错题导出到 Obsidian」。结果给出 `markdown_path`、判错/判对/半对/未知计数。把包含 `错题本.md` 和 `images/` 的整个文件夹复制进笔记库即可。只看到答案差异、平台未给出明确判错标记的题不会收入。
 
 ## 提取题目与导出 PDF
 
@@ -89,6 +105,8 @@ python -m venv .venv
 .venv\Scripts\superstar-checker.exe study-status    :: 任意新窗口查看进度
 .venv\Scripts\superstar-checker.exe study-stop      :: 任意新窗口停止
 .venv\Scripts\superstar-checker.exe homeworks <course_id> <class_id> <cpi>
+.venv\Scripts\superstar-checker.exe todos --due-from 2026-12-01 --due-to 2026-12-06
+.venv\Scripts\superstar-checker.exe export-mistakes <course_id> <class_id> <cpi> <work_id> --work-answer-id <answer_id>
 .venv\Scripts\superstar-checker.exe quizzes <course_id> <class_id> <cpi> --max-chapters 40   :: 扫描章节测验
 .venv\Scripts\superstar-checker.exe quiz <course_id> <class_id> <cpi> <knowledge_id> <jobid> :: 看测验题目
 .venv\Scripts\superstar-checker.exe homework <work_id> <detail_url>

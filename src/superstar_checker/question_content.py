@@ -34,7 +34,8 @@ def _math_text(node: Tag) -> str:
     return "".join(children) if children else node.get_text(strip=True)
 
 
-def read_parts(root: Tag, base_url: str, clean, *, skip_options: bool = False) -> list:
+def read_parts(root: Tag, base_url: str, clean, *, skip_options: bool = False,
+               keep_missing_images: bool = False) -> list:
     """返回交替出现的文本和媒体；不携带整段页面 HTML。"""
     parts = []
     buffer: list[str] = []
@@ -68,10 +69,9 @@ def read_parts(root: Tag, base_url: str, clean, *, skip_options: bool = False) -
             image = image_reference(node, base_url, clean)
             if image:
                 parts.append(image)
-            elif node.get("alt"):
-                parts.append(clean(str(node["alt"])))
             else:
-                parts.append("[图片地址缺失]")
+                alt = clean(str(node.get("alt") or ""))
+                parts.append({"url": "", "alt": alt} if keep_missing_images else alt or "[图片地址缺失]")
             return
         if node.name == "math":
             math = _math_text(node)

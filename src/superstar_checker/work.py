@@ -5,10 +5,14 @@
 """
 
 import re
-from urllib.parse import parse_qs, unquote, urljoin, urlsplit
+from html import escape
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlsplit
 
-from .client import ChaoxingClient, ChaoxingError
-from .decode import parse_work_list, parse_work_page, parse_work_score
+from bs4 import BeautifulSoup
+
+from .client import CaptchaRequired, ChaoxingClient, ChaoxingError, SessionExpired
+from .decode import parse_courses, parse_work_list, parse_work_page, parse_work_score, work_form
+from .draft_check import verify_draft
 
 MOOC1 = "https://mooc1.chaoxing.com"
 _PAGE_LIMIT = 6 * 1024 * 1024
@@ -19,6 +23,7 @@ _WORK_CACHE: dict[str, dict] = {}
 _LIST_CACHE: dict[str, str] = {}
 # (course_id, class_id) -> 已扫描的章节测验列表（增量缓存）
 _QUIZ_CACHE: dict[tuple, list[dict]] = {}
+_QUIZ_SCANNED: dict[tuple, set] = {}
 
 
 def clear_caches() -> None:
@@ -26,6 +31,19 @@ def clear_caches() -> None:
     _WORK_CACHE.clear()
     _LIST_CACHE.clear()
     _QUIZ_CACHE.clear()
+    _QUIZ_SCANNED.clear()
+    from .todos import clear_scans
+    clear_scans()
+
+
+def list_courses(client):
+    resp = client.follow("https://mooc1-api.chaoxing.com/mycourse/backclazzdata",
+                         params={"view": "json", "rss": "1"},
+                         allow_url=is_chaoxing_url, max_bytes=_PAGE_LIMIT)
+    body = resp.json()
+    if body.get("result") != 1:
+        raise ChaoxingError("课程列表接口未返回成功状态")
+    return parse_courses(body)
 
 
 def get_work_enc(client: ChaoxingClient, course_id, clazz_id, cpi) -> str:
@@ -33,7 +51,8 @@ def get_work_enc(client: ChaoxingClient, course_id, clazz_id, cpi) -> str:
     resp = client.follow(f"{MOOC1}/visit/stucoursemiddle", params={
         "courseid": course_id, "clazzid": clazz_id, "cpi": cpi,
         "ismooc2": "1", "v": "2",
-    }, headers={"Referer": "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/interaction"})
+    }, headers={"Referer": "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/interaction"},
+        allow_url=is_chaoxing_url, max_bytes=_PAGE_LIMIT)
     match = re.search(r'id="workEnc"[^>]*value="([^"]+)"', resp.text) or \
         re.search(r"value=\"([0-9a-f]{32})\"[^>]*id=\"workEnc\"", resp.text)
     if not match:
@@ -44,12 +63,15 @@ def get_work_enc(client: ChaoxingClient, course_id, clazz_id, cpi) -> str:
     return match.group(1)
 
 
-def list_homeworks(client: ChaoxingClient, course_id, clazz_id, cpi) -> list[dict]:
+def list_homeworks(client: ChaoxingClient, course_id, clazz_id, cpi, *, page: int = 1) -> list[dict]:
     enc = get_work_enc(client, course_id, clazz_id, cpi)
     resp = client.follow(f"{MOOC1}/mooc2/work/list", params={
         "courseId": course_id, "classId": clazz_id, "cpi": cpi,
-        "ut": "s", "enc": enc, "pageNum": "1",
-    }, headers={"Referer": "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/stu"})
+        "ut": "s", "enc": enc, "pageNum": str(page),
+    }, headers={"Referer": "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/stu"},
+        allow_url=is_chaoxing_url, max_bytes=_PAGE_LIMIT)
+    if resp.status_code != 200:
+        raise ChaoxingError(f"作业列表返回 HTTP {resp.status_code}")
     works = parse_work_list(resp.text)
     for w in works:
         if w["work_id"] and w["detail_url"]:
@@ -102,21 +124,51 @@ def fetch_homework(client: ChaoxingClient, work_id: str,
     parsed = _read_questions(resp, with_content=with_content)
     actual_id = work_id or _work_id_from_url(str(resp.url)) or _work_id_from_url(page_url)
     if actual_id and (parsed["action"] or not with_content):
-        _WORK_CACHE[actual_id] = _work_cache_entry(parsed, resp)
+        _remember_page(actual_id, parsed, resp)
     result = {"work_id": actual_id, "questions": parsed["questions"]}
     if with_content:
         result["name"] = parsed["name"]
     return result
 
 
-def _work_cache_entry(parsed: dict, response) -> dict:
-    return {
+def same_draft(state: dict, hidden: dict, page_url: str) -> bool:
+    # 回看时只关联同一张作答表。若平台改换链接或作答记录，宁可显示无历史。
+    return state.get("page_url") == page_url and all(
+        state["hidden"].get(key) == hidden.get(key)
+        for key in ("workAnswerId", "answerId", "courseId", "classId", "cpi"))
+
+
+def _remember_page(key, parsed, response, **extra):
+    previous = _WORK_CACHE.get(key, {})
+    page_url = str(response.url)
+    history = previous.get("history", {}) if same_draft(previous, parsed["hidden"], page_url) else {}
+    _WORK_CACHE[key] = {
         "action": parsed["action"],
         "hidden": parsed["hidden"],
         "questions": parsed["questions"],
         "answer_fields": parsed["answer_fields"],
-        "page_url": str(response.url),
+        "page_url": page_url,
+        "history": history,
+        **extra,
     }
+
+
+def diagnose_homework(client_factory, work_id: str, question_number: int = 1, detail_url: str = ""):
+    from .issue_report import question_report
+    # ensure_login 可能切换账号并清理缓存，务必在读取缓存之前调用。
+    try:
+        client = client_factory()
+        client.ensure_login()
+        state = _WORK_CACHE.get(work_id, {})
+        url = detail_url or state.get("page_url") or _LIST_CACHE.get(work_id)
+        candidates = [state] if work_id else list(_WORK_CACHE.values())
+        return question_report(client, urljoin(MOOC1, url) if url else "", question_number, candidates)
+    except SessionExpired:
+        return {"error": "请先登录学习通，再重新生成报告。"}
+    except Exception:
+        # 此入口的返回值会被直接转发。底层异常可能包含带签名的链接或本地路径。
+        from . import __version__
+        return {"report": f"Superstar Checker {__version__} · 单题问题报告\n工具未能完成单题检查。"}
 
 
 _TRUE_WORDS = {"true", "对", "正确", "t", "√", "a", "yes", "1", "是"}
@@ -124,11 +176,12 @@ _FALSE_WORDS = {"false", "错", "错误", "f", "×", "x", "b", "no", "0", "否"}
 
 
 def _format_answer(qtype: str, raw) -> str:
-    if isinstance(raw, (list, tuple)):
-        raw = "".join(str(x) for x in raw)
     text = str(raw).strip()
     if qtype in ("0", "1"):  # 单选/多选：只保留选项字母
-        return "".join(re.findall(r"[A-Za-z]", text)).upper()
+        letters = re.sub(r"[\s,，、;；]+", "", text).upper()
+        if not re.fullmatch(r"[A-Z]" if qtype == "0" else r"[A-Z]+", letters):
+            raise ChaoxingError("选择题请提供选项字母，例如 A 或 ABD")
+        return letters
     if qtype == "3":  # 判断：true/false
         low = text.lower()
         if low in _TRUE_WORDS or low.startswith("t") or low.startswith("对"):
@@ -136,20 +189,36 @@ def _format_answer(qtype: str, raw) -> str:
         if low in _FALSE_WORDS or low.startswith("f") or low.startswith("错"):
             return "false"
         raise ChaoxingError(f"判断题答案无法识别：{text!r}（请给 true/false）")
-    if qtype in ("4",):  # 填空：多空用 #分隔 传入时用 | 分隔
-        parts = [p.strip() for p in text.split("|")]
-        return "<p>" + "</p><p>".join(parts) + "</p>"
     # 简答/论述/其他：包一层 HTML
-    return "<p>" + text + "</p><br/>"
+    return "<p>" + escape(text, quote=False) + "</p><br/>"
 
 
 def _format_editor_answer(raw) -> str:
     """Match the HTML content UEditor places in each answer editor field."""
-    return "<p>" + str(raw).strip() + "</p>"
+    return "<p>" + escape(str(raw).strip(), quote=False) + "</p>"
+
+
+def _blank_answers(raw, expected: int, number: int) -> list[str]:
+    if isinstance(raw, str):
+        parts = [raw] if expected == 1 else raw.split("|")
+    elif isinstance(raw, list) and all(isinstance(part, str) for part in raw):
+        parts = raw
+    else:
+        raise ChaoxingError(f"第 {number} 题请提供文本或按空排列的文本列表")
+    if expected and len(parts) != expected:
+        difference = expected - len(parts)
+        hint = f"还差 {difference} 个答案" if difference > 0 else f"多了 {-difference} 个答案"
+        raise ChaoxingError(f"第 {number} 题有 {expected} 个空，收到 {len(parts)} 个答案，{hint}")
+    if not parts:
+        raise ChaoxingError(f"第 {number} 题没有提供答案")
+    for index, part in enumerate(parts, 1):
+        if not part.strip():
+            raise ChaoxingError(f"第 {number} 题第 {index} 空为空，请填写后再暂存")
+    return [_format_editor_answer(part) for part in parts]
 
 
 def save_homework(client: ChaoxingClient, work_id: str,
-                  answers: dict[str, str]) -> dict:
+                  answers: dict[str, str | list[str]]) -> dict:
     """仅暂存作业/测验答案（pyFlag=1）。
 
     出于风险控制，本工具【不支持自动提交】：暂存后请在学习通 App/网页中
@@ -170,24 +239,33 @@ def save_homework(client: ChaoxingClient, work_id: str,
     if missing:
         raise ChaoxingError(f"以下题目未提供答案: {missing}")
 
-    for qid, raw in answers.items():
-        qtype = qtypes.get(qid, "")
+    sent_counts = {}
+    for number, question in enumerate(state["questions"], 1):
+        qid, qtype = question["id"], question["type"]
+        raw = answers[qid]
         editor_fields = state.get("answer_fields", {}).get(qid, [])
-        if editor_fields:
-            if isinstance(raw, (list, tuple)):
-                parts = [str(item) for item in raw]
+        declared = question.get("declared_blanks", 0)
+        if editor_fields or qtype == "4" or declared:
+            if declared and editor_fields and declared != len(editor_fields):
+                raise ChaoxingError(f"第 {number} 题声明了 {declared} 个空，但只识别到 "
+                                    f"{len(editor_fields)} 个独立编辑器，请在学习通核对")
+            parts = _blank_answers(raw, declared or len(editor_fields), number)
+            sent_counts[qid] = len(parts)
+            if editor_fields:
+                data.update(zip(editor_fields, parts))
+            elif qtype == "4":
+                data[f"answertype{qid}"] = qtype
+                data[f"answer{qid}"] = "".join(parts)
             else:
-                text = str(raw)
-                parts = text.split("|") if len(editor_fields) > 1 else [text]
-            if len(parts) != len(editor_fields):
-                raise ChaoxingError(
-                    f"题目 {qid} 有 {len(editor_fields)} 个空，"
-                    f"答案需用 | 分隔并提供相同数量的内容")
-            for field_name, part in zip(editor_fields, parts):
-                data[field_name] = _format_editor_answer(part)
+                raise ChaoxingError(f"第 {number} 题的填空编辑器未识别，请在学习通核对")
             continue
+        if not isinstance(raw, str):
+            raise ChaoxingError(f"第 {number} 题请提供单个文本答案")
         data[f"answertype{qid}"] = qtype
+        if not raw.strip():
+            raise ChaoxingError(f"题目 {qid} 有空白答案")
         data[f"answer{qid}"] = _format_answer(qtype, raw)
+        sent_counts[qid] = 1
     data["answerwqbid"] = ",".join(q["id"] for q in state["questions"]) + ","
     data["pyFlag"] = "1"  # 永远仅暂存；自动提交已在服务端禁用
 
@@ -195,7 +273,10 @@ def save_homework(client: ChaoxingClient, work_id: str,
     post_url = action if action.startswith("http") else urljoin(state["page_url"], action)
     if not is_chaoxing_url(post_url):
         raise ChaoxingError("作业表单的保存地址不属于学习通")
-    resp = client.request("POST", post_url, data=data, headers={
+    # 诊断只需知道请求中有几个答案及其核对状态。原答案和平台原文不进入记录。
+    attempt = {"sent": sent_counts, "receipt": "unknown", "items": {}}
+    state.setdefault("history", {})["last_draft"] = attempt
+    resp = client.request("POST", post_url, data=data, max_bytes=_PAGE_LIMIT, headers={
         "Content-Type": "application/x-www-form-urlencoded",
         "Referer": state["page_url"],
     })
@@ -204,12 +285,41 @@ def save_homework(client: ChaoxingClient, work_id: str,
         raise ChaoxingError("保存触发风控验证码，请稍后再试")
     try:
         body = resp.json()
-        ok = body.get("status") is True
-        return {"status": ok, "saved_only": True, "response": body}
+        flag = body.get("status") if isinstance(body, dict) else None
+        accepted = flag if isinstance(flag, bool) else None
+        result = {"response": body}
     except ValueError:
-        snippet = re.sub(r"\s+", " ", body_text)[:500]
-        return {"status": resp.status_code == 200, "saved_only": True,
-                "http": resp.status_code, "response_excerpt": snippet}
+        accepted = None
+        result = {"http": resp.status_code, "response_excerpt": re.sub(r"\s+", " ", body_text)[:500]}
+    result.update(status=False, saved_only=True, platform_accepted=accepted)
+    if not 200 <= resp.status_code < 300 or accepted is False:
+        attempt["receipt"] = "rejected"
+        result["verification"] = {"status": "not_attempted", "reason": "平台未接受暂存请求"}
+        return result
+    attempt["receipt"] = "accepted" if accepted else "unknown"
+    page_html, reason = "", ""
+    try:
+        page = client.follow(state["page_url"], allow_url=_allowed_question_url,
+                             headers={"Cache-Control": "no-cache"}, max_bytes=_PAGE_LIMIT)
+        if page.status_code == 200:
+            soup = BeautifulSoup(page.text, "html.parser")
+            _, hidden = work_form(soup)
+            if same_draft(state, hidden, str(page.url)):
+                page_html = soup
+            else:
+                reason = "回读页面与原作答记录不符，请到学习通核对"
+        else:
+            reason = f"草稿页返回 HTTP {page.status_code}"
+    except ChaoxingError:
+        reason = "草稿页无法重新打开，请到学习通核对"
+    check = verify_draft(page_html, state["questions"], state.get("answer_fields", {}), data)
+    if reason:
+        check["reason"] = reason
+    result["verification"] = check
+    for row in check["items"]:
+        attempt["items"].setdefault(row["id"], []).append((row.get("blank"), row["status"]))
+    result["status"] = check["status"] == "matched"
+    return result
 
 
 def list_quizzes(client: ChaoxingClient, course_id, clazz_id, cpi,
@@ -220,43 +330,65 @@ def list_quizzes(client: ChaoxingClient, course_id, clazz_id, cpi,
     单次调用扫描 max_chapters 个章节（默认 5，避免 MCP 客户端 30s 超时），
     可重复调用直到返回数量不再增加（即扫描完毕）。
     """
-    from .study import fetch_card_attachments, fetch_chapters
-    from .decode import attachment_kind
-
     # cpi 和 uid 都是上下文的一部分，避免跨学期或切换账号后复用旧结果。
     key = (str(client.uid), str(course_id), str(clazz_id), str(cpi))
     cached = _QUIZ_CACHE.setdefault(key, [])
-    scanned_kids = {q["knowledge_id"] for q in cached}
+    scanned_kids = _QUIZ_SCANNED.setdefault(key, set())
     if rescan:
         cached.clear()
         scanned_kids.clear()
 
-    chapters = fetch_chapters(client, course_id, clazz_id, cpi)
-    todo_all = [c for c in chapters
-                if c["knowledge_id"] not in scanned_kids and c["job_count"] > 0]
-    # 标题带测验关键词的章节优先扫描（命中率最高，小批量也能先出结果）
-    kw_rank = ("测验", "测试", "练习", "作业", "quiz", "test")
-    todo_all.sort(key=lambda c: 0 if any(k in c["title"].lower() for k in kw_rank) else 1)
+    todo_all = [c for c in quiz_chapters(client, course_id, clazz_id, cpi)
+                if c["knowledge_id"] not in scanned_kids]
     todo = todo_all[: max(1, min(max_chapters, 200))]
     for ch in todo:
         try:
-            atts, _ = fetch_card_attachments(client, course_id, clazz_id,
-                                             cpi, ch["knowledge_id"])
-        except Exception:
+            found = chapter_quizzes(client, course_id, clazz_id, cpi, ch)
+        except (CaptchaRequired, SessionExpired):
+            raise
+        except ChaoxingError:
             continue
-        for att in atts:
-            if attachment_kind(att) == "work" or str(att.get("jobid", "")).startswith("work-"):
-                prop = att.get("property") or {}
-                cached.append({
-                    "knowledge_id": ch["knowledge_id"],
-                    "chapter": ch["title"],
-                    "name": prop.get("name") or prop.get("title") or "",
-                    "jobid": att.get("jobid"),
-                    "enc": att.get("enc"),
-                    "isPassed": att.get("isPassed"),
-                })
+        cached.extend(found)
         scanned_kids.add(ch["knowledge_id"])
     return cached
+
+
+def quiz_chapters(client, course_id, clazz_id, cpi):
+    from .study import fetch_chapters
+    chapters = fetch_chapters(client, course_id, clazz_id, cpi)
+    keywords = ("测验", "测试", "练习", "作业", "quiz", "test")
+    return sorted((ch for ch in chapters if ch["job_count"] > 0),
+                  key=lambda ch: not any(k in ch["title"].lower() for k in keywords))
+
+
+def _quiz_params(course_id, clazz_id, cpi, knowledge_id, att, defaults):
+    jobid = att["jobid"]
+    return {
+        "api": "1", "workId": jobid.removeprefix("work-"), "jobid": jobid, "originJobId": jobid,
+        "needRedirect": "true", "skipHeader": "true", "knowledgeid": knowledge_id,
+        "ktoken": defaults.get("ktoken", ""), "cpi": cpi, "ut": "s", "clazzId": clazz_id,
+        "type": "", "enc": att.get("enc", ""), "mooc2": "1", "courseid": course_id,
+    }
+
+
+def chapter_quizzes(client, course_id, clazz_id, cpi, chapter):
+    from .decode import attachment_kind
+    from .study import fetch_card_attachments
+    kid = chapter["knowledge_id"]
+    atts, defaults = fetch_card_attachments(client, course_id, clazz_id, cpi, kid)
+    found = []
+    for att in atts:
+        jobid = att.get("jobid")
+        if not isinstance(jobid, str) or not jobid or not (
+                attachment_kind(att) == "work" or jobid.startswith("work-")):
+            continue
+        prop = att.get("property") or {}
+        params = _quiz_params(course_id, clazz_id, cpi, kid, att, defaults)
+        found.append({"knowledge_id": kid, "chapter": chapter["title"],
+                      "name": prop.get("name") or prop.get("title") or "",
+                      "jobid": jobid, "enc": att.get("enc"), "isPassed": att.get("isPassed"),
+                      "url": f"{MOOC1}/mooc-ans/api/work?{urlencode(params)}"})
+    return found
 
 
 def fetch_quiz_questions(client: ChaoxingClient, course_id, clazz_id, cpi,
@@ -269,25 +401,20 @@ def fetch_quiz_questions(client: ChaoxingClient, course_id, clazz_id, cpi,
     att = next((a for a in atts if a.get("jobid") == jobid), None)
     if att is None:
         raise ChaoxingError(f"章节 {knowledge_id} 下没有任务点 {jobid}")
-    work_id = jobid.replace("work-", "")
-    resp = client.follow(f"{MOOC1}/mooc-ans/api/work", params={
-        "api": "1", "workId": work_id, "jobid": jobid, "originJobId": jobid,
-        "needRedirect": "true", "skipHeader": "true",
-        "knowledgeid": knowledge_id, "ktoken": defaults.get("ktoken", ""),
-        "cpi": cpi, "ut": "s", "clazzId": clazz_id, "type": "",
-        "enc": att.get("enc", ""), "mooc2": "1", "courseid": course_id,
-    }, headers={"Referer": f"{MOOC1}/mooc-ans/mycourse/studentstudy"},
+    params = _quiz_params(course_id, clazz_id, cpi, knowledge_id, att, defaults)
+    resp = client.follow(f"{MOOC1}/mooc-ans/api/work", params=params,
+        headers={"Referer": f"{MOOC1}/mooc-ans/mycourse/studentstudy"},
         allow_url=_allowed_question_url, max_bytes=_PAGE_LIMIT)
     parsed = _read_questions(resp, with_content=with_content)
     if parsed["action"] or not with_content:
-        _WORK_CACHE[jobid] = {**_work_cache_entry(parsed, resp), "kind": "quiz"}
+        _remember_page(jobid, parsed, resp, kind="quiz")
     return {"knowledge_id": knowledge_id, "jobid": jobid,
             "name": (att.get("property") or {}).get("name") or "",
             "questions": parsed["questions"]}
 
 
 def get_homework_score(client: ChaoxingClient, course_id, clazz_id, cpi,
-                       work_id: str, work_answer_id: str = "") -> dict:
+                       work_id: str, work_answer_id: str = "", *, for_notebook: bool = False) -> dict:
     """查已批阅/已提交作业的得分与正确答案。
 
     流程：record-list（校验+次数）→ record-detail（AJAX 接口，含每题对错与正确答案）。
@@ -301,7 +428,8 @@ def get_homework_score(client: ChaoxingClient, course_id, clazz_id, cpi,
         url = _LIST_CACHE.get(work_id)
         if url:
             page = url if url.startswith("http") else urljoin(MOOC1, url)
-            resp = client.follow(page, headers={"Referer": f"{MOOC1}/mooc2/work/list"})
+            resp = client.follow(page, headers={"Referer": f"{MOOC1}/mooc2/work/list"},
+                                 allow_url=_allowed_question_url, max_bytes=_PAGE_LIMIT)
             m = re.search(r'id="workAnswerId"[^>]*value="([^"]+)"', resp.text)
             if m and m.group(1):
                 work_answer_id = m.group(1)
@@ -318,7 +446,10 @@ def get_homework_score(client: ChaoxingClient, course_id, clazz_id, cpi,
         "courseId": course_id, "classId": clazz_id, "workId": work_id,
         "workAnswerId": work_answer_id, "cpi": cpi,
         "api": "1", "mooc2": "1", "ut": "s",
-    }, headers={"Referer": f"{MOOC1}/mooc2/work/list"})
+    }, headers={"Referer": f"{MOOC1}/mooc2/work/list"}, allow_url=_allowed_question_url,
+        max_bytes=_PAGE_LIMIT)
+    if resp.status_code != 200:
+        return {"error": f"批阅记录获取失败（HTTP {resp.status_code}）"}
     if "作业记录已被删除" in resp.text:
         return {"error": "作答记录不存在（可能未提交过，或参数不匹配）"}
 
@@ -328,9 +459,12 @@ def get_homework_score(client: ChaoxingClient, course_id, clazz_id, cpi,
         "ut": "s", "isdisplaytable": "0", "firstHeader": "2",
         "isWork": "false", "workSystem": "0", "api": "1",
         "archive": "false", "mooc2": "1",
-    }, headers={"Referer": str(resp.url)})
+    }, headers={"Referer": str(resp.url)}, allow_url=_allowed_question_url, max_bytes=_PAGE_LIMIT)
     if detail.status_code != 200:
         return {"error": f"批阅详情获取失败（HTTP {detail.status_code}）"}
+    if for_notebook:
+        from .mistakes import export_review
+        return export_review(client, detail.text, str(detail.url))
     result = parse_work_score(detail.text)
     # 从列表页补充总分（record-detail 页可能没有汇总分数）
     scores = re.findall(r'viewScore">([\d.]+)分', resp.text)

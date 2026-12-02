@@ -35,7 +35,8 @@ def _ensure_session(client: ChaoxingClient) -> None:
     """
     jar = client._client.cookies.jar
     if not any(getattr(c, "domain", "").endswith("notice.chaoxing.com") for c in jar):
-        client.follow(f"{NOTICE_HOST}/pc/notice/myNotice",
+        from .work import is_chaoxing_url
+        client.follow(f"{NOTICE_HOST}/pc/notice/myNotice", allow_url=is_chaoxing_url, max_bytes=6 * 1024 * 1024,
                       headers={"Referer": "https://i.chaoxing.com/"})
 
 
@@ -47,7 +48,7 @@ def _raw_notices(client: ChaoxingClient, folder_uuid: str, keyword: str,
         "startTime": "", "endTime": "", "gKw": "", "gName": "", "year": "",
         "tag": "", "fidsCode": "", "queryFolderNoticePrevYear": "",
         "filterSenderPuids": "",
-    }, headers={"Content-Type": "application/x-www-form-urlencoded",
+    }, max_bytes=6 * 1024 * 1024, headers={"Content-Type": "application/x-www-form-urlencoded",
                 "X-Requested-With": "XMLHttpRequest",
                 "Referer": f"{NOTICE_HOST}/pc/notice/myNotice"})
     body = resp.json()
@@ -59,7 +60,7 @@ def _raw_notices(client: ChaoxingClient, folder_uuid: str, keyword: str,
 def list_folders(client: ChaoxingClient) -> list[dict]:
     """收件箱文件夹列表（含用户自建文件夹与未读/总数）。"""
     _ensure_session(client)
-    resp = client.request("POST", f"{NOTICE_HOST}/pc/notice/getNoticeFolders",
+    resp = client.request("POST", f"{NOTICE_HOST}/pc/notice/getNoticeFolders", max_bytes=1024 * 1024,
                           headers={"X-Requested-With": "XMLHttpRequest",
                                    "Referer": f"{NOTICE_HOST}/pc/notice/myNotice"})
     body = resp.json()
@@ -111,24 +112,29 @@ def _parse_notice(item: dict) -> dict:
     return base
 
 
+def notice_page(client, folder_uuid, keyword="", after=""):
+    _ensure_session(client)
+    notices = _raw_notices(client, folder_uuid, keyword, after).get("notices") or {}
+    items = notices.get("list") or []
+    following = str(notices.get("lastGetId") or "")
+    if _as_bool(notices.get("lastPage")) or not items or following == after:
+        following = ""
+    return [_parse_notice(item) for item in items], following
+
+
 def list_notices(client: ChaoxingClient, folder_uuid: str = "", keyword: str = "",
                  limit: int = 50, unread_only: bool = False) -> list[dict]:
     """拉取通知列表（自动翻页到 limit 条），归一化输出。"""
-    _ensure_session(client)
     out, last_value = [], ""
     for _ in range(20):  # 翻页保护
-        body = _raw_notices(client, folder_uuid, keyword, last_value)
-        notices = body.get("notices") or {}
-        items = notices.get("list") or []
-        for item in items:
-            parsed = _parse_notice(item)
+        rows, last_value = notice_page(client, folder_uuid, keyword, last_value)
+        for parsed in rows:
             if unread_only and parsed.get("is_read"):
                 continue
             out.append(parsed)
         if len(out) >= limit:
             out = out[:limit]
             break
-        last_value = notices.get("lastGetId") or ""
-        if notices.get("lastPage") or not last_value or not items:
+        if not last_value:
             break
     return out

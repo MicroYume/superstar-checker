@@ -45,15 +45,20 @@ def _rt_of(att: dict) -> str:
 
 def fetch_chapters(client: ChaoxingClient, course_id, clazz_id, cpi) -> list[dict]:
     """抓取并解析课程章节树。"""
+    from .work import is_chaoxing_url
     resp = client.follow(f"{MOOC2_ANS}/mooc2-ans/mycourse/studentcourse", params={
         "courseid": course_id, "clazzid": clazz_id, "cpi": cpi, "ut": "s",
-    }, headers={"Referer": f"{MOOC2_ANS}/mooc2-ans/visit/interaction"})
+    }, headers={"Referer": f"{MOOC2_ANS}/mooc2-ans/visit/interaction"},
+        allow_url=is_chaoxing_url, max_bytes=6 * 1024 * 1024)
+    if resp.status_code != 200:
+        raise ChaoxingError(f"章节列表返回 HTTP {resp.status_code}")
     return parse_chapters(resp.text)
 
 
 def fetch_card_attachments(client: ChaoxingClient, course_id, clazz_id, cpi,
                            knowledge_id) -> tuple[list[dict], dict]:
     """遍历 num=0..6 抓取知识点的全部任务卡片。"""
+    from .work import is_chaoxing_url
     attachments, seen = [], set()
     defaults = {}
     for num in range(7):
@@ -61,7 +66,10 @@ def fetch_card_attachments(client: ChaoxingClient, course_id, clazz_id, cpi,
             "clazzid": clazz_id, "courseid": course_id, "knowledgeid": knowledge_id,
             "ut": "s", "cpi": cpi, "num": num, "mooc2": "1",
             "v": "2025-0424-1038-3",
-        }, headers={"Referer": f"{MOOC1}/mooc-ans/mycourse/studentstudy"})
+        }, headers={"Referer": f"{MOOC1}/mooc-ans/mycourse/studentstudy"},
+            allow_url=is_chaoxing_url, max_bytes=6 * 1024 * 1024)
+        if resp.status_code != 200:
+            raise ChaoxingError(f"章节卡片返回 HTTP {resp.status_code}")
         m_arg = parse_marg(resp.text)
         if not m_arg:
             break
