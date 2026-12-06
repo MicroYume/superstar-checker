@@ -13,6 +13,7 @@ from PIL import Image
 
 from .export_files import export_path, find_export
 from .question_content import labeled_choices
+from .question_tables import table_html
 from .session_store import STORE_DIR
 
 EXPORT_DIR = STORE_DIR / "exports"
@@ -28,20 +29,32 @@ def _md(text):
     return re.sub(r"([\\`*_\[\]#!|~$])", r"\\\1", escape(_plain(text), quote=False))
 
 
-def _compose(parts, path, images):
+def _compose(parts, path, images, *, in_cell=False):
     markdown, pictures = [], []
     missing = 0
+    def render_cell(parts):
+        nonlocal missing
+        body, refs, failed = _compose(parts, path, images, in_cell=True)
+        pictures.extend(refs)
+        missing += failed
+        return body
+
+    encode = escape if in_cell else _md
     for part in parts:
         if isinstance(part, str) or "mathml" in part:
             text = part if isinstance(part, str) else part["text"]
             if text.strip():
-                markdown.append(_md(text))
+                markdown.append(encode(text))
+            continue
+        if "rows" in part:
+            table = table_html(part, render_cell)
+            markdown.append(table if in_cell else "\n\n" + table + "\n\n")
             continue
         data = images.get(part["url"]) if part["url"] else None
         alt = _plain(part.get("alt", "") or "题图")
         if data is None:
             missing += 1
-            markdown.append(_md(f"[{alt} · 图片未能读取]"))
+            markdown.append(encode(f"[{alt} · 图片未能读取]"))
             continue
         digest = hashlib.sha256(data).hexdigest()
         ref = f"images/{digest}.png"
@@ -50,8 +63,8 @@ def _compose(parts, path, images):
             asset.parent.mkdir(exist_ok=True)
             asset.write_bytes(data)
         pictures.append(digest)
-        markdown.append(f"![{_md(alt)}]({ref})")
-    return " ".join(markdown), pictures, missing
+        markdown.append(f'<img alt="{escape(alt)}" src="{ref}">' if in_cell else f"![{_md(alt)}]({ref})")
+    return re.sub(r" *\n(?: *\n)+ *", "\n\n", " ".join(markdown)).strip(), pictures, missing
 
 
 def _preview(data):
@@ -87,7 +100,8 @@ def _check(path, state, *, check_images=True):
     if len(lines) != len(state["lines"]):
         return "成稿行数与导出时不符"
     for row in state["rows"]:
-        if lines[row["line"]] != state["lines"][row["line"]]:
+        segment = slice(row["line"], row.get("end_line", row["line"] + 1))
+        if lines[segment] != state["lines"][segment]:
             return f"第 {row['question']} 题的{row['label']}与原页对应内容不符"
     if lines != state["lines"]:
         return "成稿题序或正文已变化"
@@ -134,9 +148,14 @@ def write_markdown(title, questions, images, filename=""):
             if warning or failed or not body or not source:
                 issue = warning or ("图片缺失" if failed else "内容为空")
                 warnings.append(f"第 {n} 题 · {label} · {issue}")
+            if position:
+                if body.startswith("<table>"):
+                    body = "\n\n" + body
+                body = f"- **{label}**　" + body.replace("\n", "\n  ")
+            start = len(lines)
+            lines.extend(body.split("\n"))
             rows.append({"question": n, "label": label, "source": source,
-                         "line": len(lines), "pictures": pics})
-            lines.append(body if label == "题干" else f"- **{label}**　{body}")
+                         "line": start, "end_line": len(lines), "pictures": pics})
             lines.append("")
         for i in range(q["blank_count"]):
             lines.extend([f"第 {i + 1} 空　＿＿＿＿＿＿", ""])
@@ -201,7 +220,8 @@ def review(export_id, cursor, verdict):
             if end > cursor and (row["pictures"] or row["question"] != rows[steps[cursor][0]]["question"]):
                 break
             evidence.append(_json({"question": row["question"], "label": row["label"],
-                                   "source": row["source"], "markdown": lines[row["line"]]}))
+                                   "source": row["source"], "markdown": "\n".join(
+                                       lines[row["line"]:row.get("end_line", row["line"] + 1)])}))
             for digest in row["pictures"][j:j+1]:
                 evidence.append(_json({"source_image": j + 1, "markdown_image": f"images/{digest}.png"}))
                 asset = path.parent / "images" / (digest + ".png")

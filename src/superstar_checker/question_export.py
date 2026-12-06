@@ -8,6 +8,7 @@ from io import BytesIO
 from PIL import Image, ImageOps
 
 from .client import ChaoxingError
+from .question_tables import table_text
 from .work import is_chaoxing_url
 
 _IMAGE_LIMIT = 4 * 1024 * 1024
@@ -69,18 +70,38 @@ class QuestionImages:
 def number_parts(question: dict):
     """给一题的各处图片编号，保持所在题干或选项。"""
     number = 0
-    for parts in [question["stem"], *question["choices"]]:
+    def number_area(parts):
+        nonlocal number
         numbered = []
         for part in parts:
             if isinstance(part, str):
                 numbered.append(part)
+            elif "rows" in part:
+                caption = number_area(part["caption"])
+                rows = [[{**cell, "parts": number_area(cell["parts"])} for cell in row] for row in part["rows"]]
+                numbered.append({**part, "caption": caption, "rows": rows})
             elif "text" in part:
                 numbered.append(part["text"])
             else:
                 number += 1
                 numbered.append((number, part))
-        yield numbered
+        return numbered
+
+    for parts in [question["stem"], *question["choices"]]:
+        yield number_area(parts)
+
+
+def numbered_images(parts):
+    for part in parts:
+        if isinstance(part, tuple):
+            yield part
+        elif isinstance(part, dict):
+            yield from numbered_images(part["caption"])
+            for row in part["rows"]:
+                for cell in row:
+                    yield from numbered_images(cell["parts"])
 
 
 def parts_as_text(parts) -> str:
-    return " ".join(part if isinstance(part, str) else f"[图{part[0]}]" for part in parts)
+    return " ".join(part if isinstance(part, str) else table_text(part, parts_as_text)
+                    if isinstance(part, dict) else f"[图{part[0]}]" for part in parts).strip()

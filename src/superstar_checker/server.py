@@ -15,7 +15,7 @@ from . import materials, notice, question_markdown, session_store, study, todos,
 from .export_files import find_export
 from .client import ChaoxingClient, ChaoxingError
 from .decode import QUESTION_TYPE_NAMES
-from .question_export import QuestionImages, number_parts, parts_as_text
+from .question_export import QuestionImages, number_parts, numbered_images, parts_as_text
 from .study import MANAGER
 
 mcp = FastMCP(
@@ -71,7 +71,7 @@ def _with_question_images(client: ChaoxingClient, result: dict) -> dict | CallTo
     if not isinstance(questions, list) or not any(q.get("images") for q in questions):
         return result
 
-    content = []
+    content = [TextContent(type="text", text=result["message"])] if result.get("read_only") else []
     image_count = 0
     image_bytes = 0
     for question in questions:
@@ -333,6 +333,7 @@ def _extract_questions(page_url, work_id, quiz, output, start, limit, filename="
     summary = {"format": output, "title": title, "total": len(questions),
                "count": len(selected), "from": start, "to": last}
     summary.update({key: source[key] for key in ("work_id", "jobid") if source.get(key)})
+    summary.update({key: source[key] for key in ("read_only", "message") if key in source})
     if last < len(questions):
         summary["next_start"] = last + 1
 
@@ -374,10 +375,7 @@ def _extract_questions(page_url, work_id, quiz, output, start, limit, filename="
             item["options"] = [parts_as_text(parts) for parts in options]
         missing = []
         for parts in [stem, *options]:
-            for part in parts:
-                if isinstance(part, str):
-                    continue
-                number, info = part
+            for number, info in numbered_images(parts):
                 url = info["url"]
                 if url in attached:
                     item.setdefault("image_refs", {})[number] = attached[url]

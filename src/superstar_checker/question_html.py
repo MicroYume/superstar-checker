@@ -6,6 +6,7 @@ from html import escape
 from .session_store import STORE_DIR
 from .export_files import export_path
 from .question_content import labeled_choices
+from .question_tables import table_html
 
 EXPORT_DIR = STORE_DIR / "exports"
 _STYLE = """
@@ -19,6 +20,9 @@ article { border-bottom: 1px solid #d2d9df; padding: 1.1rem 0 }
 h2 { font-size: 1rem; margin: 0 0 .45rem; break-after: avoid }
 .stem, .option { margin: .3rem 0 }
 .option { padding-left: 1.25rem }
+table { border-collapse: collapse; margin: .6rem 0; max-width: 100% }
+th, td { border: 1px solid #83919c; padding: .2rem .6rem; text-align: start }
+th { background: #edf2f5 }
 img { max-width: 100%; max-height: 19rem; width: auto; height: auto; vertical-align: middle }
 .missing { color: #723c24 }
 .blank { margin: .4rem 0 0; color: #536272 }
@@ -40,6 +44,8 @@ def write_html(title, questions, images, filename=""):
         for part in parts:
             if isinstance(part, str):
                 yield escape(part)
+            elif "rows" in part:
+                yield table_html(part, lambda cell: "".join(render(cell)))
             elif "mathml" in part:
                 # 解析器按 MathML 标签白名单生成，已转义所有文本。
                 yield part["mathml"]

@@ -11,7 +11,8 @@ from urllib.parse import parse_qs, urljoin, urlparse
 from bs4 import BeautifulSoup
 
 from . import secret_font
-from .question_content import image_reference, read_parts, source_evidence
+from .question_content import image_reference, read_parts, readable_text, source_evidence
+from .question_tables import QuestionSoup
 
 # 题型代码（页面 data 属性原始值）：0单选 1多选 2简答(问答) 3判断 4填空 5名词解释
 # 6论述 7计算 8其他 9分录 10资料 11连线 14完形填空 15阅读理解
@@ -213,29 +214,49 @@ def page_text_cleaner(html):
     return _clean
 
 
+def _enabled_answer(node):
+    return not (node.has_attr("readonly") or node.has_attr("disabled")
+                or node.find_parent("fieldset", disabled=True) or node.get("contenteditable") == "false")
+
+
 def work_form(soup):
-    # 选真正的作答提交表单：页面上可能有"题目纠错"等无关表单，
-    # 以 action 含 addStudentWorkNew / 表单内含答案输入为准，都未命中再退回首表单
-    form = None
-    for f in soup.find_all("form"):
-        if "addStudentWorkNew" in (f.get("action", "") or ""):
-            form = f
-            break
-    if form is None:
-        for f in soup.find_all("form"):
-            if f.find("input", id="answerwqbid") or \
-                    f.find("input", attrs={"name": re.compile(r"^answertype")}):
-                form = f
-                break
-    if form is None:
-        form = soup.find("form")
-    action = form.get("action", "") if form else ""
+    """仅返回作答表单；空 action 使用旧版作答页的暂存地址。"""
+    blocks = soup.select("div.singleQuesId, div.questionLi")
+    candidates = []
+    for form in soup.find_all("form"):
+        owned = form.select("div.singleQuesId, div.questionLi")
+        if blocks and (not owned or all(b.select_one(".mark_name .qtContent") for b in owned)):
+            continue
+        known = re.fullmatch(r"addStudentWorkNew(?:Web)?", urlparse(form.get("action") or "").path.rsplit("/", 1)[-1])
+        inputs = []
+        for block in owned:
+            qid = block.get("data") or ""
+            for node in block.select('textarea, input:not([type="hidden"]), [contenteditable]'):
+                if (node.get("id", "").startswith("answerEditor") or node.get("name") == "answer" + qid
+                        or node.get("type") in ("radio", "checkbox") or node.has_attr("contenteditable")):
+                    inputs.append(node)
+        if inputs and not any(_enabled_answer(c) for c in inputs):
+            continue
+        markers = form.select('input#answerwqbid, input[name="answerwqbid"], input[name^="answertype"]')
+        if not inputs and markers and not any(_enabled_answer(c) for c in markers):
+            continue
+        if known or (owned and (inputs or markers)):
+            candidates.append((bool(known), form))
+    if not candidates:
+        # 批阅页查询成绩仍需要作答记录号，不保留纠错等无关表单字段。
+        hidden = {}
+        for key in ("workAnswerId", "answerId"):
+            values = {n["value"] for n in soup.select(f'input[name="{key}"], input[id="{key}"]') if n.get("value")}
+            if len(values) == 1:
+                hidden[key] = values.pop()
+        return "", hidden
+    _, form = max(candidates, key=lambda item: item[0])
+    action = (form.get("action") or "").strip() or "/work/addStudentWorkNewWeb"
     hidden = {}
-    if form:
-        for inp in form.find_all("input", attrs={"type": "hidden"}):
-            name = inp.get("name") or inp.get("id")
-            if name:
-                hidden[name] = inp.get("value", "")
+    for inp in form.find_all("input", attrs={"type": "hidden"}):
+        name = inp.get("name") or inp.get("id")
+        if name:
+            hidden[name] = inp.get("value", "")
 
     return action, hidden
 
@@ -243,7 +264,7 @@ def work_form(soup):
 def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False,
                     keep_missing_images: bool = False) -> dict:
     """解析作答页，同时保留题目图片和多空编辑器字段映射。"""
-    soup = BeautifulSoup(html, "html.parser")
+    soup = QuestionSoup(html, "html.parser")
     _clean = page_text_cleaner(html)
     action, hidden = work_form(soup)
     questions = []
@@ -282,10 +303,15 @@ def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False
         for li in option_nodes:
             text = li.get("aria-label") or li.get_text(" ", strip=True)
             text = _clean(text)
+            if li.find("table"):
+                text = readable_text(read_parts(li, base_url, _clean)) or text
             # 页面 UI 拼在选项后面的冗余字样
             text = re.sub(r"(选择|正确答案)$", "", text).strip()
             if text:
                 options.append(text)
+        if (title_el or block).find("table"):
+            title = readable_text(read_parts(title_el or block, base_url, _clean, rich_math=True,
+                                             excluded=option_nodes))
         editor_pattern = re.compile(
             rf"^answerEditor{re.escape(outer_data)}(\d+)$")
         editors = []

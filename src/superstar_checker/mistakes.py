@@ -6,10 +6,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from bs4 import BeautifulSoup
-
 from .decode import page_text_cleaner
 from .question_content import read_parts
+from .question_tables import QuestionSoup, table_html
 from .question_export import QuestionImages
 from .session_store import STORE_DIR
 
@@ -32,7 +31,7 @@ def _verdict(block):
 
 
 def _review_questions(html, url):
-    soup = BeautifulSoup(html, "html.parser")
+    soup = QuestionSoup(html, "html.parser")
     clean = page_text_cleaner(html)
     heading = soup.select_one(".workTitle, .work-title, .ceyan_name h3, h2.mark_title") or soup.title
     title = clean(heading.get_text(" ", strip=True)) if heading else "学习通作业"
@@ -84,12 +83,16 @@ def export_review(client, html, url):
         staging.mkdir()
         paths = {}
 
-        def render(parts, fallback):
+        def render(parts, fallback="", *, in_cell=False):
             nonlocal missing
             pieces = []
             for part in parts:
                 if isinstance(part, str):
-                    pieces.append(_markdown(part))
+                    pieces.append(escape(part) if in_cell else _markdown(part))
+                    continue
+                if "rows" in part:
+                    table = table_html(part, lambda cell: render(cell, in_cell=True))
+                    pieces.append(table if in_cell else "\n\n" + table + "\n\n")
                     continue
                 source = part["url"]
                 if source not in paths:
@@ -100,9 +103,11 @@ def export_review(client, html, url):
                         path = f"images/figure-{len(paths)}.png"
                         (staging / path).write_bytes(data)
                         paths[source] = path
-                alt = _markdown(part.get("alt") or "题图")
+                label = part.get("alt") or "题图"
+                alt = escape(label) if in_cell else _markdown(label)
                 if paths[source]:
-                    pieces.append(f"![{alt}]({paths[source]})")
+                    pieces.append(f'<img src="{paths[source]}" alt="{alt}">' if in_cell
+                                  else f"![{alt}]({paths[source]})")
                 else:
                     pieces.append(f"（图片无法读取：{alt}）")
                     missing += 1

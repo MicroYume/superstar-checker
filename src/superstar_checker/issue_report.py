@@ -4,7 +4,7 @@ from . import __version__
 from .client import CaptchaRequired, ChaoxingError, SessionExpired
 from .decode import QUESTION_TYPE_NAMES, parse_work_page
 from .draft_check import current_editor_states
-from .question_export import QuestionImages, number_parts
+from .question_export import QuestionImages, number_parts, numbered_images
 from .work import _allowed_question_url, _PAGE_LIMIT, same_draft
 
 
@@ -13,10 +13,7 @@ def _image_summary(client, question):
     results = []
     total = 0
     for area, parts in enumerate(number_parts(question)):
-        for part in parts:
-            if isinstance(part, str):
-                continue
-            index, ref = part
+        for index, ref in numbered_images(parts):
             total += 1
             if total > 12:
                 continue

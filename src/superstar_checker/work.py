@@ -16,6 +16,11 @@ from .draft_check import verify_draft
 
 MOOC1 = "https://mooc1.chaoxing.com"
 _PAGE_LIMIT = 6 * 1024 * 1024
+_READ_ONLY_HINT = "当前是只读页面，可以查看或导出题目，无法暂存答案。"
+
+
+def _access_info(parsed):
+    return {"read_only": False} if parsed["action"] else {"read_only": True, "message": _READ_ONLY_HINT}
 
 # MCP server 进程内缓存：work_id -> 作答页状态
 _WORK_CACHE: dict[str, dict] = {}
@@ -146,9 +151,8 @@ def fetch_homework(client: ChaoxingClient, work_id: str,
                          allow_url=_allowed_question_url, max_bytes=_PAGE_LIMIT)
     parsed = _read_questions(resp, with_content=with_content)
     actual_id = work_id or _work_id_from_url(str(resp.url)) or _work_id_from_url(page_url)
-    if actual_id and (parsed["action"] or not with_content):
-        _remember_page(actual_id, parsed, resp)
-    result = {"work_id": actual_id, "questions": parsed["questions"]}
+    _remember_page(actual_id, parsed, resp, source_url=page_url)
+    result = {"work_id": actual_id, **_access_info(parsed), "questions": parsed["questions"]}
     if with_content:
         result["name"] = _assignment_name(parsed, page_url, str(resp.url), actual_id)
     return result
@@ -164,6 +168,10 @@ def same_draft(state: dict, hidden: dict, page_url: str) -> bool:
 def _remember_page(key, parsed, response, **extra):
     previous = _WORK_CACHE.get(key, {})
     page_url = str(response.url)
+    if not parsed["action"]:
+        _revoke_draft(page_url, extra.get("source_url"), parsed["hidden"])
+    if not key:
+        return
     history = previous.get("history", {}) if same_draft(previous, parsed["hidden"], page_url) else {}
     _WORK_CACHE[key] = {
         "action": parsed["action"],
@@ -174,6 +182,16 @@ def _remember_page(key, parsed, response, **extra):
         "history": history,
         **extra,
     }
+
+
+def _revoke_draft(page_url, source_url, hidden):
+    urls = {page_url, source_url} - {None, ""}
+    record = hidden.get("workAnswerId") or hidden.get("answerId")
+    for state in list(_WORK_CACHE.values()):
+        old = state["hidden"]
+        if (state.get("page_url") in urls or state.get("source_url") in urls
+                or (record and record == (old.get("workAnswerId") or old.get("answerId")))):
+            state["action"] = ""
 
 
 def diagnose_homework(client_factory, work_id: str, question_number: int = 1, detail_url: str = ""):
@@ -251,6 +269,8 @@ def save_homework(client: ChaoxingClient, work_id: str,
     if not state:
         raise ChaoxingError(
             f"内存中没有作业 {work_id} 的作答状态，请先调用 get_homework/get_quiz_questions")
+    if not state["action"]:
+        raise ChaoxingError(_READ_ONLY_HINT)
 
     data = dict(state["hidden"])
     qtypes = {q["id"]: q["type"] for q in state["questions"]}
@@ -292,7 +312,7 @@ def save_homework(client: ChaoxingClient, work_id: str,
     data["answerwqbid"] = ",".join(q["id"] for q in state["questions"]) + ","
     data["pyFlag"] = "1"  # 永远仅暂存；自动提交已在服务端禁用
 
-    action = state["action"] or "/work/addStudentWorkNewWeb"
+    action = state["action"]
     post_url = action if action.startswith("http") else urljoin(state["page_url"], action)
     if not is_chaoxing_url(post_url):
         raise ChaoxingError("作业表单的保存地址不属于学习通")
@@ -326,8 +346,12 @@ def save_homework(client: ChaoxingClient, work_id: str,
                              headers={"Cache-Control": "no-cache"}, max_bytes=_PAGE_LIMIT)
         if page.status_code == 200:
             soup = BeautifulSoup(page.text, "html.parser")
-            _, hidden = work_form(soup)
-            if same_draft(state, hidden, str(page.url)):
+            current_action, hidden = work_form(soup)
+            if not current_action:
+                if soup.select_one("div.singleQuesId, div.questionLi"):
+                    _revoke_draft(str(page.url), state["page_url"], hidden)
+                reason = "回读页面缺少作答表单，无法核对草稿"
+            elif same_draft(state, hidden, str(page.url)):
                 page_html = soup
             else:
                 reason = "回读页面与原作答记录不符，请到学习通核对"
@@ -429,9 +453,8 @@ def fetch_quiz_questions(client: ChaoxingClient, course_id, clazz_id, cpi,
         headers={"Referer": f"{MOOC1}/mooc-ans/mycourse/studentstudy"},
         allow_url=_allowed_question_url, max_bytes=_PAGE_LIMIT)
     parsed = _read_questions(resp, with_content=with_content)
-    if parsed["action"] or not with_content:
-        _remember_page(jobid, parsed, resp, kind="quiz")
-    return {"knowledge_id": knowledge_id, "jobid": jobid,
+    _remember_page(jobid, parsed, resp, kind="quiz")
+    return {"knowledge_id": knowledge_id, "jobid": jobid, **_access_info(parsed),
             "name": parsed["assignment_title"] or (att.get("property") or {}).get("name")
                     or (att.get("property") or {}).get("title") or _page_name(parsed),
             "questions": parsed["questions"]}
@@ -447,7 +470,7 @@ def get_homework_score(client: ChaoxingClient, course_id, clazz_id, cpi,
     if not work_answer_id:
         state = _WORK_CACHE.get(work_id) or _WORK_CACHE.get(f"work-{work_id}")
         if state:
-            work_answer_id = state["hidden"].get("workAnswerId", "")
+            work_answer_id = state["hidden"].get("workAnswerId") or state["hidden"].get("answerId", "")
     if not work_answer_id:
         url = _LIST_CACHE.get(work_id)
         if url:

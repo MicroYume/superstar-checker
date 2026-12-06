@@ -7,6 +7,8 @@ from urllib.parse import urljoin
 
 from bs4 import Comment, NavigableString, Tag
 
+from .question_tables import read_table, table_text
+
 _LETTER = re.compile(r"^\s*([A-Za-zＡ-Ｚａ-ｚ])(?:[.．、:：)）]\s*|\s+|$)")
 
 
@@ -70,9 +72,11 @@ def source_evidence(root, base_url, clean, *, excluded=(), option=False):
         if node.get("data-tex") or node.get("data-latex"):
             chunks.append(str(node.get("data-tex") or node["data-latex"]))
             return
-        structured = node.name in _MATH_TAGS or node.name in ("sup", "sub")
+        structured = node.name in _MATH_TAGS or node.name in ("sup", "sub", "table", "caption", "tr", "th", "td")
         if structured:
-            chunks.append(f"<{node.name}>")
+            spans = "".join(f' {key}="{escape(str(node[key]))}"' for key in ("colspan", "rowspan")
+                            if node.name in ("th", "td") and key in node)
+            chunks.append(f"<{node.name}{spans}>")
         for child in node.children:
             visit(child)
         if structured:
@@ -101,6 +105,18 @@ def image_reference(image: Tag, base_url: str, clean) -> dict | None:
     if not source:
         return None
     return {"url": urljoin(base_url, source), "alt": clean(str(image.get("alt") or ""))}
+
+
+def readable_text(parts):
+    pieces = []
+    for part in parts:
+        if isinstance(part, str):
+            pieces.append(part)
+        elif "rows" in part:
+            pieces.append(table_text(part, readable_text))
+        else:
+            pieces.append(part.get("text") or part.get("alt") or "[图片]")
+    return " ".join(pieces).strip()
 
 
 def _math_text(node: Tag) -> str:
@@ -154,6 +170,9 @@ def read_parts(root: Tag, base_url: str, clean, *, skip_options: bool = False,
     buffer: list[str] = []
     excluded_ids = {id(node) for node in excluded}
 
+    def visible(node):
+        return id(node) not in excluded_ids and node.get("aria-hidden") != "true" and not node.has_attr("hidden")
+
     def flush():
         text = clean("".join(buffer))
         if text:
@@ -166,13 +185,19 @@ def read_parts(root: Tag, base_url: str, clean, *, skip_options: bool = False,
         if isinstance(node, NavigableString):
             buffer.append(str(node))
             return
-        if not isinstance(node, Tag) or id(node) in excluded_ids:
+        if not isinstance(node, Tag) or not visible(node):
             return
         if (node.name in ("style", "template", "input", "textarea", "iframe", "button")
                 or (rich_math and (node.get("contenteditable") in ("", "true", "plaintext-only")
                                    or "mark_answer" in node.get("class", [])))
-                or node.get("aria-hidden") == "true" or node.has_attr("hidden")
                 or (skip_options and (node.name == "ul" or "answerBg" in node.get("class", [])))):
+            return
+        if node.name == "table":
+            flush()
+            def cell_parts(cell):
+                return read_parts(cell, base_url, clean, skip_options=skip_options,
+                                  keep_missing_images=keep_missing_images, rich_math=rich_math, excluded=excluded)
+            parts.append(read_table(node, cell_parts, visible))
             return
         math = node.get("data-latex") or node.get("data-tex")
         if node.name == "script":
