@@ -7,6 +7,7 @@ build/
 dist/
 
 # Local editor, agent, and debug files
+/AGENTS.md
 .idea/
 .vscode/
 .zcode/
