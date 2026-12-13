@@ -75,7 +75,7 @@ def fetch_card_attachments(client: ChaoxingClient, course_id, clazz_id, cpi,
             break
         defaults.update(m_arg.get("defaults") or {})
         for att in m_arg.get("attachments") or []:
-            key = (att.get("jobid"), att.get("objectId"), att.get("cardid"))
+            key = (att.get("jobid"), att.get("objectId"), att.get("cardid"), att.get("mid"))
             if key in seen:
                 continue
             seen.add(key)
@@ -297,7 +297,7 @@ def study_attachments(client: ChaoxingClient, course_id, clazz_id, cpi,
                       knowledge_id, attachments: list[dict],
                       defaults: dict | None = None,
                       stop_event: threading.Event | None = None,
-                      progress_cb=None) -> list[dict]:
+                      progress_cb=None, quiz_cb=None) -> list[dict]:
     """处理一组任务点附件（视频按真实节奏）。"""
     ctx = {"course_id": course_id, "clazz_id": clazz_id, "cpi": cpi,
            "knowledge_id": knowledge_id, "userid": client.uid,
@@ -309,10 +309,20 @@ def study_attachments(client: ChaoxingClient, course_id, clazz_id, cpi,
     for att in attachments:
         name = _attachment_name(att)
         kind = attachment_kind(att)
+        if stop_event is not None and stop_event.is_set():
+            break
+        quiz = None
+        if kind in ("video", "media"):
+            from .video_quiz import inspect_video
+            quiz = inspect_video(client, ctx["userid"], course_id, clazz_id, cpi,
+                                 knowledge_id, att, ctx["defaults"])
+            if quiz["score"]["state"] == "none":
+                quiz = None
+            elif quiz_cb:
+                quiz_cb(quiz)
         if att.get("isPassed") is True or att.get("isPassed") == "true":
-            results.append({"name": name, "kind": kind, "status": "skipped", "detail": "已完成"})
-            continue
-        if kind in ("video", "audio", "media"):
+            res = {"name": name, "kind": kind, "status": "skipped", "detail": "已完成"}
+        elif kind in ("video", "audio", "media"):
             res = _study_media(client, ctx, att, name, stop_event, progress_cb)
             if (res.get("reason") == "unconfirmed" and att.get("jobid")
                     and (stop_event is None or not stop_event.is_set())):
@@ -327,6 +337,8 @@ def study_attachments(client: ChaoxingClient, course_id, clazz_id, cpi,
         else:
             res = {"name": name, "kind": kind, "status": "unsupported",
                    "detail": f"暂不支持的任务类型: {att.get('type') or att.get('card_type')}"}
+        if quiz:
+            res["video_quiz"] = quiz["score"]
         res.setdefault("kind", kind)
         results.append(res)
     return results
@@ -334,7 +346,7 @@ def study_attachments(client: ChaoxingClient, course_id, clazz_id, cpi,
 
 def study_knowledge(client: ChaoxingClient, course_id, clazz_id, cpi,
                     knowledge_id, stop_event: threading.Event | None = None,
-                    progress_cb=None) -> dict:
+                    progress_cb=None, quiz_cb=None) -> dict:
     """完成一个知识点（章节小节）的全部任务点（视频真实节奏，耗时=剩余时长）。"""
     attachments, defaults = fetch_card_attachments(client, course_id, clazz_id,
                                                    cpi, knowledge_id)
@@ -342,7 +354,7 @@ def study_knowledge(client: ChaoxingClient, course_id, clazz_id, cpi,
         return {"knowledge_id": knowledge_id, "results": [],
                 "summary": "未发现任务点（可能已全部完成或该节无任务）"}
     results = study_attachments(client, course_id, clazz_id, cpi, knowledge_id,
-                                attachments, defaults, stop_event, progress_cb)
+                                attachments, defaults, stop_event, progress_cb, quiz_cb)
     passed = sum(1 for r in results if r["status"] in ("passed", "skipped"))
     return {"knowledge_id": knowledge_id, "results": results,
             "summary": f"{passed}/{len(results)} 个任务点完成"}
@@ -461,7 +473,7 @@ class StudyManager:
             self._stop.clear()
             self._state = {"running": True, "course_id": course_id,
                            "class_id": clazz_id, "cpi": str(cpi),
-                           "uid": str(client.uid), "results": [],
+                           "uid": str(client.uid), "results": [], "video_quizzes": [],
                            "current": "扫描章节中…", "started_at": time.time(),
                            "pid": os.getpid()}
             _save_state(self._state)
@@ -500,10 +512,17 @@ class StudyManager:
                             "playing": playing, "duration": duration}
                     _save_state(self._state)
 
+                def quiz_cb(info):
+                    with self._lock:
+                        summary = {"chapter": ch["title"], **info}
+                        summary.pop("video_passed")  # 此时尚未播放，播放结果由任务点单独报告。
+                        self._state["video_quizzes"].append(summary)
+                        _save_state(self._state)
+
                 try:
                     res = study_knowledge(client, course_id, clazz_id, cpi,
                                           ch["knowledge_id"],
-                                          stop_event=self._stop, progress_cb=cb)
+                                          stop_event=self._stop, progress_cb=cb, quiz_cb=quiz_cb)
                 except ChaoxingError as e:
                     res = {"knowledge_id": ch["knowledge_id"], "results":
                            [{"name": ch["title"], "status": "failed", "detail": str(e)}],
@@ -531,6 +550,8 @@ class StudyManager:
                     self._state["current"] = "已停止"
                 else:
                     self._state["current"] = "有任务未通过" if has_unfinished else "全部完成"
+                    if any(q["score"]["state"] != "all_correct" for q in self._state.get("video_quizzes", [])):
+                        self._state["current"] = ("有任务未通过" if has_unfinished else "任务点已处理") + "，互动题待核对"
                 _save_state(self._state)
 
     def stop(self) -> dict:
@@ -548,10 +569,10 @@ class StudyManager:
         if not st.get("running"):
             recent = st.get("results", [])[-5:]
             return {"running": False, "state": st.get("current"),
-                    "error": st.get("error", ""),
+                    "error": st.get("error", ""), "video_quizzes": st.get("video_quizzes", []),
                     "processed": len(st.get("results", [])), "recent": recent}
         return {"running": True, "current_chapter": st.get("current"),
-                "video_progress": st.get("video_progress"),
+                "video_progress": st.get("video_progress"), "video_quizzes": st.get("video_quizzes", []),
                 "pending_total": st.get("pending_total"),
                 "processed": len(st.get("results", [])),
                 "recent": st.get("results", [])[-3:],

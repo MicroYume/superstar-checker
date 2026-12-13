@@ -99,9 +99,11 @@ class ChaoxingClient:
     # ---- 底层请求 ----
 
     def request(self, method: str, url: str, *, max_bytes: int | None = None,
-                **kw) -> httpx.Response:
-        """带全局限速的单次请求。"""
+                expected_uid: str | None = None, **kw) -> httpx.Response:
+        """带全局限速的单次请求。依赖先前读题结果时，在同一把锁内核对账号。"""
         with self._io_lock:
+            if expected_uid is not None and str(self._uid) != expected_uid:
+                raise ChaoxingError("账号已切换，请重新读取题目")
             wait = self._min_interval - (time.monotonic() - self._last_request)
             if wait > 0:
                 time.sleep(wait)

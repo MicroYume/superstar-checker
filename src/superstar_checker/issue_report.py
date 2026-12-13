@@ -2,7 +2,7 @@
 
 from . import __version__
 from .client import CaptchaRequired, ChaoxingError, SessionExpired
-from .decode import QUESTION_TYPE_NAMES, parse_work_page
+from .decode import parse_work_page
 from .draft_check import current_editor_states
 from .question_export import QuestionImages, number_parts, numbered_images
 from .work import _allowed_question_url, _PAGE_LIMIT, same_draft
@@ -78,7 +78,9 @@ def question_report(client, url, number, candidates):
     question = questions[number - 1]
     qid = question["id"]
     editors = parsed["answer_fields"].get(qid, [])
-    label = "填空" if editors else QUESTION_TYPE_NAMES.get(question["type"], "未知题型")
+    label = question["type_name"]
+    if label.startswith("未知("):
+        label = "未知题型"
     lines = [f"第 {number} 题（{label}）。"]
     if editors or question["type"] == "4" or question.get("declared_blanks"):
         if question.get("declared_blanks"):

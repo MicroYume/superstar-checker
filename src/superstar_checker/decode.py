@@ -162,7 +162,7 @@ def parse_work_list(html: str) -> list[dict]:
         status_text = status_el.get_text(strip=True) if status_el else ""
         works.append({
             "work_id": work_id,
-            "answer_id": (query.get("answerId") or [""])[0],
+            "answer_id": (query.get("workAnswerId") or query.get("answerId") or [""])[0],
             "detail_url": url,
             "title": title_el.get_text(" ", strip=True) if title_el else "",
             "status": status_text,
@@ -171,6 +171,7 @@ def parse_work_list(html: str) -> list[dict]:
             "done": bool(status_text)
                     and not any(s in status_text for s in _UNDONE_STATUSES),
             "is_reviewed": "已批阅" in status_text or "已批改" in status_text,
+            "status_source": "work-list",
         })
 
     # 结构一：li[data]（旧版）
@@ -282,11 +283,20 @@ def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False
         answer_input = block.find("input", id=re.compile(r"^answertype"))
         if answer_input and not qtype:
             qtype = answer_input.get("value", "")
+        type_label = ""
         if review_title is not None:
-            badge = block.select_one(".mark_name .colorShallow")
-            type_label = badge.get_text(strip=True).strip("()（）").removesuffix("题") if badge else ""
-            if not qtype:
-                qtype = next((code for code, name in QUESTION_TYPE_NAMES.items() if name == type_label), "")
+            # 只读页的标签可能形如「（综合应用题，10分）」。保留原名，诊断报告不带出题干。
+            for badge in block.select(".mark_name .colorShallow, .mark_name .questionType"):
+                if review_title in badge.parents:
+                    continue
+                text = _clean(badge.get_text(" ", strip=True)).strip("()（）【】[] ")
+                label = re.split(r"[，,、（(\s]", text, maxsplit=1)[0]
+                if re.fullmatch(r"[\u3400-\u9fff]{1,20}题", label) or label in QUESTION_TYPE_NAMES.values():
+                    type_label = label
+                    break
+            if not qtype and type_label:
+                qtype = next((code for code, name in QUESTION_TYPE_NAMES.items()
+                              if name == type_label.removesuffix("题")), "")
         options = []
         option_selector = "ul.Zy_ulTop > li, .mark_letter > li"
         if qtype in ("0", "1", "3") and not block.select_one(option_selector):
@@ -341,7 +351,7 @@ def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False
             "id": outer_data,
             "type": qtype,
             "type_name": "填空" if field_names else
-                QUESTION_TYPE_NAMES.get(qtype, f"未知({qtype})"),
+                QUESTION_TYPE_NAMES.get(qtype, type_label or (f"未知({qtype})" if qtype else "未知题型")),
             "title": title,
             "title_html": title_el.decode_contents() if title_el else "",
             "images": images,
@@ -373,21 +383,19 @@ def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False
 
 def parse_work_score(html: str) -> dict:
     """解析已批阅作业详情页：总分 + 每题我的答案/正确答案（尽力解析）。"""
-    soup = BeautifulSoup(html, "html.parser")
-    result = {"total_score": "", "questions": []}
-    total = soup.select_one("span.resultNum") or soup.select_one(".score,.finalScore")
-    if total:
-        result["total_score"] = total.get_text(strip=True)
-    for timu in soup.select("div.TiMu"):
-        q = {"title": re.sub(r"\s+", " ", timu.get_text(" ", strip=True))[:200]}
-        green = timu.find_parent().select_one(".colorGreen") if timu.find_parent() else None
-        deep = timu.find_parent().select_one(".colorDeep") if timu.find_parent() else None
-        if green:
-            q["correct_answer"] = re.sub(r"\s+", " ", green.get_text(" ", strip=True))
-        if deep:
-            q["my_answer"] = re.sub(r"\s+", " ", deep.get_text(" ", strip=True))
+    from .work_review import detail_total, grade_question, question_blocks
+    soup = QuestionSoup(html, "html.parser")
+    clean = page_text_cleaner(html)
+    result = {"total_score": detail_total(soup), "questions": []}
+    for block in question_blocks(soup):
+        stem = block.select_one(".mark_name .qtContent, .Zy_TItle") or block.select_one(".TiMu") or block
+        q = {"title": clean(stem.get_text(" ", strip=True))[:200], **grade_question(block)}
+        for key, primary, fallback in (("correct_answer", ".rightAnswerContent", ".colorGreen"),
+                                       ("my_answer", ".stuAnswerContent", ".colorDeep")):
+            answer = block.select_one(primary) or block.select_one(fallback)
+            if answer:
+                q[key] = clean(answer.get_text(" ", strip=True))
         result["questions"].append(q)
-    # 页面无 TiMu 时的兜底：整页抽取"正确答案"附近文本
     if not result["questions"]:
         text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
         result["raw_excerpt"] = text[:3000]

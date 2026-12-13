@@ -105,3 +105,45 @@ def numbered_images(parts):
 def parts_as_text(parts) -> str:
     return " ".join(part if isinstance(part, str) else table_text(part, parts_as_text)
                     if isinstance(part, dict) else f"[图{part[0]}]" for part in parts).strip()
+
+
+def select_questions(source, output, start=1, limit=None):
+    if start < 1 or (limit is not None and limit < 1):
+        raise ChaoxingError("start 和 limit 必须为正整数")
+    questions = source["questions"]
+    if start > len(questions):
+        raise ChaoxingError(f"起始题号超出范围，本页共有 {len(questions)} 题")
+    count = limit if limit is not None else (20 if output == "text" else len(questions))
+    selected = [{**question, "number": index}
+                for index, question in enumerate(questions[start - 1:start - 1 + count], start)]
+    last = selected[-1]["number"]
+    title = source.get("name") or "学习通题目"
+    summary = {"format": output, "title": title, "total": len(questions),
+               "count": len(selected), "from": start, "to": last}
+    summary.update({key: source[key] for key in ("work_id", "jobid") if source.get(key)})
+    summary.update({key: source[key] for key in ("read_only", "message") if key in source})
+    if last < len(questions):
+        summary["next_start"] = last + 1
+
+    return selected, summary
+
+
+def write_question_file(client, selected, summary, filename=""):
+    output, title = summary["format"], summary["title"]
+    assets = QuestionImages(client, count=80, budget=32 * 1024 * 1024)
+    if output == "md":
+        from .question_markdown import write_markdown
+        path, missing, status, issues = write_markdown(title, selected, assets, filename)
+        summary.update(review_status=status, issues=issues, export_id=path.parent.name,
+                       next_tool="review_question_markdown", cursor=0)
+    else:
+        if output == "html":
+            from .question_html import write_html as writer
+        elif output == "pdf":
+            from .question_pdf import write_pdf as writer
+        else:
+            raise ChaoxingError("请选择 HTML、PDF 或 Markdown 文件格式")
+        path, missing = writer(title, selected, assets, filename)
+    summary[f"{output}_path"] = str(path)
+    summary["unavailable_images"] = missing
+    return path

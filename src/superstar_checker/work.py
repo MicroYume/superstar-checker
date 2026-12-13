@@ -26,6 +26,7 @@ def _access_info(parsed):
 _WORK_CACHE: dict[str, dict] = {}
 # work_id -> 详情页 URL（来自列表）
 _LIST_CACHE: dict[str, str] = {}
+_LIST_ROWS: dict[tuple[str, str, str, str], dict] = {}
 _WORK_TITLES: dict[str, str] = {}  # 按详情链接区分同编号的班级作业。
 # (course_id, class_id) -> 已扫描的章节测验列表（增量缓存）
 _QUIZ_CACHE: dict[tuple, list[dict]] = {}
@@ -36,6 +37,7 @@ def clear_caches() -> None:
     """清除与当前登录账号绑定的作业、通知和测验缓存。"""
     _WORK_CACHE.clear()
     _LIST_CACHE.clear()
+    _LIST_ROWS.clear()
     _WORK_TITLES.clear()
     _QUIZ_CACHE.clear()
     _QUIZ_SCANNED.clear()
@@ -82,6 +84,7 @@ def list_homeworks(client: ChaoxingClient, course_id, clazz_id, cpi, *, page: in
     works = parse_work_list(resp.text)
     for w in works:
         if w["work_id"] and w["detail_url"]:
+            _LIST_ROWS[str(course_id), str(clazz_id), str(cpi), w["work_id"]] = w.copy()
             _LIST_CACHE[w["work_id"]] = w["detail_url"]
             if w["title"]:
                 _WORK_TITLES[urljoin(MOOC1, w["detail_url"])] = w["title"]
@@ -179,6 +182,7 @@ def _remember_page(key, parsed, response, **extra):
         "questions": parsed["questions"],
         "answer_fields": parsed["answer_fields"],
         "page_url": page_url,
+        "title": parsed.get("assignment_title", ""),
         "history": history,
         **extra,
     }
@@ -467,27 +471,29 @@ def get_homework_score(client: ChaoxingClient, course_id, clazz_id, cpi,
     流程：record-list（校验+次数）→ record-detail（AJAX 接口，含每题对错与正确答案）。
     work_answer_id 缺省时会自动从缓存的作答状态或详情页提取。
     """
+    key = (str(course_id), str(clazz_id), str(cpi), str(work_id))
+    row = _LIST_ROWS.get(key, {})
+    state = _WORK_CACHE.get(work_id) or _WORK_CACHE.get(f"work-{work_id}") or {}
+    hidden = state.get("hidden", {})
+    same_course = all(not hidden.get(k) or str(hidden[k]) == v
+                      for k, v in zip(("courseId", "classId", "cpi"), key))
+    # 旧的按作业号缓存也存放通知链接。同号作业已知属于别的班时不能回退到该链接。
+    other_class = any(k[-1] == key[-1] and k != key for k in _LIST_ROWS)
+    if other_class and (not row or state.get("source_url") != row["detail_url"]):
+        same_course = False
+    cached_id = (hidden.get("workAnswerId") or hidden.get("answerId")) if same_course else None
     if not work_answer_id:
-        state = _WORK_CACHE.get(work_id) or _WORK_CACHE.get(f"work-{work_id}")
-        if state:
-            work_answer_id = state["hidden"].get("workAnswerId") or state["hidden"].get("answerId", "")
+        work_answer_id = cached_id or row.get("answer_id")
     if not work_answer_id:
-        url = _LIST_CACHE.get(work_id)
+        url = row.get("detail_url") or (None if other_class else _LIST_CACHE.get(work_id))
         if url:
-            page = url if url.startswith("http") else urljoin(MOOC1, url)
-            resp = client.follow(page, headers={"Referer": f"{MOOC1}/mooc2/work/list"},
+            resp = client.follow(urljoin(MOOC1, url), headers={"Referer": f"{MOOC1}/mooc2/work/list"},
                                  allow_url=_allowed_question_url, max_bytes=_PAGE_LIMIT)
-            m = re.search(r'id="workAnswerId"[^>]*value="([^"]+)"', resp.text)
-            if m and m.group(1):
-                work_answer_id = m.group(1)
-            else:
-                # 已提交待批阅的"查看页"里字段名叫 answerId
-                m2 = re.search(r'id="answerId"[^>]*value="([^"]+)"', resp.text)
-                if m2:
-                    work_answer_id = m2.group(1)
+            _, fields = work_form(BeautifulSoup(resp.text, "html.parser"))
+            work_answer_id = fields.get("workAnswerId") or fields.get("answerId")
     if not work_answer_id:
-        return {"error": "缺少 workAnswerId：请先对该作业调用一次 get_homework，"
-                         "或从收件箱通知链接进入后重试"}
+        return {"error": "缺少作答编号，请从作业列表获取 answer_id，或先读取这份作业。"}
+    work_answer_id = str(work_answer_id)
 
     resp = client.follow(f"{MOOC1}/mooc-ans/work/record-list", params={
         "courseId": course_id, "classId": clazz_id, "workId": work_id,
@@ -509,11 +515,18 @@ def get_homework_score(client: ChaoxingClient, course_id, clazz_id, cpi,
     }, headers={"Referer": str(resp.url)}, allow_url=_allowed_question_url, max_bytes=_PAGE_LIMIT)
     if detail.status_code != 200:
         return {"error": f"批阅详情获取失败（HTTP {detail.status_code}）"}
+    from .work_review import attach_history, matches_detail, record_history
+    if not matches_detail(detail.text, str(detail.url), work_answer_id):
+        return {"error": "批阅详情的作答编号与本次查询不一致，请重新读取作业列表。"}
+    attempts, record_title = record_history(resp.text)
     if for_notebook:
         from .mistakes import export_review
-        return export_review(client, detail.text, str(detail.url))
-    result = parse_work_score(detail.text)
-    # 从列表页补充总分（record-detail 页可能没有汇总分数）
-    scores = re.findall(r'viewScore">([\d.]+)分', resp.text)
-    result["attempt_scores"] = scores
-    return result
+        title = row.get("title") or record_title
+        if not title and same_course and (cached_id == work_answer_id or not cached_id):
+            title = state.get("title")
+        if not title and not other_class:
+            titles = {name for link, name in _WORK_TITLES.items() if _work_id_from_url(link) == work_id}
+            if len(titles) == 1:
+                title = titles.pop()
+        return export_review(client, detail.text, str(detail.url), title)
+    return attach_history(parse_work_score(detail.text), attempts, work_answer_id, row.get("status"))

@@ -12,7 +12,9 @@
   superstar-checker study-start <course_id> <class_id> <cpi>            # 后台刷课
   superstar-checker study-status / study-stop
   superstar-checker homeworks <course_id> <class_id> <cpi>
-  superstar-checker homework <work_id>
+  superstar-checker homework <work_id> <detail_url>
+  superstar-checker homework-score <course_id> <class_id> <cpi> <work_id>
+  superstar-checker export-questions <detail_url> --output html
   superstar-checker materials <course_id> <class_id> <cpi>
 """
 
@@ -107,12 +109,24 @@ def main() -> None:
 
     p = sub.add_parser("courses", help="课程列表")
     p = sub.add_parser("todos", help="汇总跨课程待办")
+    p.add_argument("--scope", choices=("all", "inbox"), default="all",
+                   help="all 汇总在读课程待办，inbox 核对所有文件夹的作业通知")
+    p.add_argument("--course-id", default="", help="指定课程，可查询非在读课程，需配合 --class-id")
+    p.add_argument("--class-id", default="")
     p.add_argument("--due-from", default="")
     p.add_argument("--due-to", default="")
-    p = sub.add_parser("export-mistakes", help="将一份已批阅作业的错题导出为 Markdown")
-    add_course_args(p)
-    p.add_argument("work_id")
-    p.add_argument("--work-answer-id", default="")
+    for command, help_text in (("homework-score", "查看本次作业的成绩来源和批阅内容"),
+                               ("export-mistakes", "导出错题和部分得分题到 Markdown")):
+        p = sub.add_parser(command, help=help_text)
+        add_course_args(p)
+        p.add_argument("work_id")
+        p.add_argument("--work-answer-id", default="", help="指定作答编号，默认从课程作业列表读取")
+    p = sub.add_parser("export-questions", help="只读导出作业题目，Markdown 原题导出及视觉复核请使用 MCP")
+    p.add_argument("detail_url", help="学习通作业详情链接")
+    p.add_argument("--output", "-o", choices=("html", "pdf"), required=True)
+    p.add_argument("--filename", default="", help="默认使用老师的作业名")
+    p.add_argument("--start", type=int, default=1)
+    p.add_argument("--limit", type=int)
     p = sub.add_parser("chapters", help="章节树")
     add_course_args(p)
     p = sub.add_parser("study", help="刷章节的文档/阅读任务（视频请用 study-start）")
@@ -124,6 +138,21 @@ def main() -> None:
     sub.add_parser("study-stop", help="停止后台刷课（进度保留）")
     p = sub.add_parser("homeworks", help="作业列表")
     add_course_args(p)
+    p = sub.add_parser("video-quizzes", help="分批查询视频互动题，包含已完成章节")
+    add_course_args(p)
+    p.add_argument("--cursor", type=int, default=0)
+    p.add_argument("--max-chapters", type=int, default=3)
+    for command, help_text in (("video-quiz", "查看视频互动题和保存的答案"),
+                               ("video-answer", "实际提交一道视频互动题或复核原答案")):
+        p = sub.add_parser(command, help=help_text)
+        add_course_args(p)
+        p.add_argument("knowledge_id")
+        p.add_argument("video_id")
+        if command == "video-answer":
+            p.add_argument("question_id")
+            choice = p.add_mutually_exclusive_group(required=True)
+            choice.add_argument("--answer", help="选项字母，如 A 或 AC")
+            choice.add_argument("--recheck", action="store_true", help="重新提交待确认题的云端原答案")
     p = sub.add_parser("quizzes", help="扫描章节测验列表")
     add_course_args(p)
     p.add_argument("--max-chapters", type=int, default=30)
@@ -189,15 +218,41 @@ def main() -> None:
         elif args.cmd == "todos":
             from .todos import list_todos
             client.ensure_login()
-            result = list_todos(client, due_from=args.due_from, due_to=args.due_to)
+            result = list_todos(client, due_from=args.due_from, due_to=args.due_to, scope=args.scope,
+                                course_id=args.course_id, class_id=args.class_id)
             while result["next"]:
                 result = list_todos(client, cursor=result["next"])
             _print(result)
-        elif args.cmd == "export-mistakes":
-            from .work import get_homework_score
+        elif args.cmd in ("homework-score", "export-mistakes"):
+            from .work import get_homework_score, list_homeworks
             client.ensure_login()
-            _print(get_homework_score(client, args.course_id, args.class_id, args.cpi,
-                                      args.work_id, args.work_answer_id, for_notebook=True))
+            course = (args.course_id, args.class_id, args.cpi)
+            if not args.work_answer_id:
+                # CLI 每次启动都是新进程，不能依赖上一次 homeworks 命令留下的缓存。
+                seen = set()
+                for page in range(1, 11):
+                    rows = list_homeworks(client, *course, page=page)
+                    ids = {r["work_id"] for r in rows}
+                    if args.work_id in ids:
+                        break
+                    if not ids - seen:
+                        break
+                    seen.update(ids)
+            result = get_homework_score(client, *course, args.work_id, args.work_answer_id,
+                                        for_notebook=args.cmd == "export-mistakes")
+            if "error" in result:
+                raise ChaoxingError(result["error"])
+            _print(result)
+        elif args.cmd == "export-questions":
+            from .work import fetch_homework
+            from .question_export import select_questions, write_question_file
+            if args.start < 1 or (args.limit is not None and args.limit < 1):
+                parser.error("--start 和 --limit 必须为正整数")
+            client.ensure_login()
+            source = fetch_homework(client, "", args.detail_url, with_content=True)
+            questions, summary = select_questions(source, args.output, args.start, args.limit)
+            write_question_file(client, questions, summary, args.filename)
+            _print(summary)
         elif args.cmd == "chapters":
             from .study import fetch_chapters
             _print(fetch_chapters(client, args.course_id, args.class_id, args.cpi))
@@ -240,6 +295,7 @@ def main() -> None:
                         "current": st.get("current"),
                         "chapter_index": st.get("chapter_index"),
                         "video_progress": st.get("video_progress"),
+                        "video_quizzes": st.get("video_quizzes", []),
                         "processed": len(st.get("results", []))})
         elif args.cmd == "study-stop":
             from .study import FileStopEvent
@@ -249,6 +305,16 @@ def main() -> None:
         elif args.cmd == "homeworks":
             from .work import list_homeworks
             _print(list_homeworks(client, args.course_id, args.class_id, args.cpi))
+        elif args.cmd in ("video-quizzes", "video-quiz", "video-answer"):
+            from . import video_quiz
+            course = args.course_id, args.class_id, args.cpi
+            if args.cmd == "video-quizzes":
+                _print(video_quiz.scan(client, *course, args.cursor, args.max_chapters))
+            elif args.cmd == "video-quiz":
+                _print(video_quiz.questions(client, *course, args.knowledge_id, args.video_id))
+            else:
+                _print(video_quiz.submit(client, *course, args.knowledge_id, args.video_id,
+                                         args.question_id, args.answer or "", args.recheck))
         elif args.cmd == "quizzes":
             from .work import list_quizzes
             _print(list_quizzes(client, args.course_id, args.class_id, args.cpi,

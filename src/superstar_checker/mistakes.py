@@ -1,4 +1,4 @@
-"""导出平台明确判错的题目及其本地图片到 Markdown。"""
+"""导出错题、部分得分题和对应图片到 Markdown。"""
 
 import re
 from html import escape
@@ -11,6 +11,7 @@ from .question_content import read_parts
 from .question_tables import QuestionSoup, table_html
 from .question_export import QuestionImages
 from .session_store import STORE_DIR
+from .work_review import grade_question, question_blocks
 
 EXPORT_DIR = STORE_DIR / "exports"
 
@@ -19,36 +20,24 @@ def _markdown(text):
     return re.sub(r"([\\`*_\[\]#|~$])", r"\\\1", escape(text, quote=False))
 
 
-def _verdict(block):
-    # 选项内也可能含正误图标。只采信批阅区中的标记。
-    scopes = block.select(".mark_score, .mark_judge_name, .mark_answer, .marking, .markingResult")
-    markers = {"marking_bandui": "partial", "marking_cuo": "wrong", "marking_dui": "correct"}
-    found = set()
-    for scope in scopes:
-        for tag in [scope, *scope.select(".marking_bandui, .marking_cuo, .marking_dui")]:
-            found.update(markers[c] for c in tag.get("class", []) if c in markers)
-    return found.pop() if len(found) == 1 else "unknown"
-
-
-def _review_questions(html, url):
+def _review_questions(html, url, known_title=""):
     soup = QuestionSoup(html, "html.parser")
     clean = page_text_cleaner(html)
-    heading = soup.select_one(".workTitle, .work-title, .ceyan_name h3, h2.mark_title") or soup.title
-    title = clean(heading.get_text(" ", strip=True)) if heading else "学习通作业"
-    blocks = soup.select("div.singleQuesId, div.questionLi")
-    if not blocks:
-        # 旧版题干和批阅信息同属一个父容器。共用容器时无法可靠匹配。
-        for stem in soup.select("div.TiMu"):
-            if len(stem.parent.select("div.TiMu")) == 1:
-                blocks.append(stem.parent)
-            else:
-                blocks.append(stem)
+    heading = soup.select_one(".workTitle, .work-title, .ceyan_name h3, h2.mark_title")
+    title = clean(heading.get_text(" ", strip=True)) if heading else ""
+    if title in {"", "作业详情", "作业", "学习通", "超星学习通", "学习通作业"}:
+        title = known_title or (clean(soup.title.get_text(" ", strip=True)) if soup.title else "") or "学习通作业"
+    blocks = question_blocks(soup)
+    unknown = []
     counts = dict.fromkeys(("wrong", "correct", "partial", "unknown"), 0)
     wrong = []
     for number, block in enumerate(blocks, 1):
-        verdict = _verdict(block)
+        grade = grade_question(block)
+        verdict = grade["verdict"]
         counts[verdict] += 1
-        if verdict != "wrong":
+        if verdict == "unknown":
+            unknown.append({"number": number, "reason": grade["reason"]})
+        if verdict not in ("wrong", "partial"):
             continue
         def parts(node):
             return read_parts(node, url, clean) if node else []
@@ -60,16 +49,16 @@ def _review_questions(html, url):
 
         stem = block.select_one(".mark_name .qtContent, .Zy_TItle") or block.select_one(".TiMu, .Cy_TItle")
         choices = block.select(".mark_letter > li, .Zy_ulTop > li") or block.select(".answerBg")
-        wrong.append({"number": number, "stem": parts(stem),
+        wrong.append({"number": number, "stem": parts(stem), **grade,
                       "choices": [parts(node) for node in choices],
                       "mine": answer(".stuAnswerContent", ".mark_key .colorDeep, .colorDeep"),
                       "correct": answer(".rightAnswerContent", ".mark_key .colorGreen, .colorGreen")})
-    return title, counts, wrong
+    return title, counts, wrong, unknown
 
 
-def export_review(client, html, url):
-    title, counts, questions = _review_questions(html, url)
-    report = {"title": title, "counts": counts, "markdown_path": None}
+def export_review(client, html, url, known_title=""):
+    title, counts, questions, unknown = _review_questions(html, url, known_title)
+    report = {"title": title, "counts": counts, "markdown_path": None, "unknown_reasons": unknown}
     if not questions:
         report["message"] = ("本页缺少可识别的批阅结果" if not sum(counts.values()) or counts["unknown"]
                              else "本页没有明确判错的题目")
@@ -115,7 +104,10 @@ def export_review(client, html, url):
 
         lines = [f"# {_markdown(title)} · 错题本"]
         for q in questions:
-            lines.extend(["", f"## 第 {q['number']} 题", "", render(q["stem"], "题干未显示"), ""])
+            label = "部分得分" if q["verdict"] == "partial" else "错题"
+            if q["verdict_source"] == "score":
+                label += f"（{q['score']}/{q['max_score']} 分）"
+            lines.extend(["", f"## 第 {q['number']} 题 · {label}", "", render(q["stem"], "题干未显示"), ""])
             for choice in q["choices"]:
                 lines.append("- " + render(choice, "选项未显示"))
             lines.extend(["", "**我的答案**　" + render(q["mine"], "页面未显示"),

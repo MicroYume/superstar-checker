@@ -109,6 +109,8 @@ class AssignmentToolsTests(unittest.IsolatedAsyncioTestCase):
             while result["next"]:
                 result = await self.tool(mcp, "get_todos", {"cursor": result["next"]})
             self.assertTrue(result["complete"])
+            self.assertIn("截止时间（日期 / 剩余）", result["report_markdown"])
+            self.assertIn("已提交", result["report_markdown"])
             self.assertEqual(result["warnings"], [])
             items = {(r["course_id"], r["work_id"]): r for r in result["items"]}
             self.assertEqual(set(items), {("1", "b"), ("1", "z"), ("2", "b")})

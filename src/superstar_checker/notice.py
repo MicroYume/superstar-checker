@@ -73,8 +73,8 @@ def list_folders(client: ChaoxingClient) -> list[dict]:
             for f in (body.get("msg") or [])]
 
 
-def _parse_notice(item: dict) -> dict:
-    """把原始通知归一化：作业类通知提取作业直达信息，文本类提取正文。"""
+def _notice_entries(item: dict, expand: bool):
+    """通知列表每条显示一次；核对待办时展开每个作业附件。"""
     base = {
         "id": item.get("idCode"),
         "sender": item.get("createrName"),
@@ -82,55 +82,78 @@ def _parse_notice(item: dict) -> dict:
         "is_read": _as_bool(item.get("isread", 0)),
         "type": "text",
     }
-    raw_att = item.get("attachment")
-    if raw_att:
+    atts = item.get("attachment") or []
+    if isinstance(atts, str):
         try:
-            atts = json.loads(raw_att)
-            att = next((a for a in atts if a.get("att_web")), None)
-            if att:
-                web = att["att_web"]
-                base.update({
-                    "type": web.get("examOrWork", "work"),  # work=作业 exam=考试
-                    "title": web.get("title"),
-                    "homework_id": web.get("examOrWorkId"),
-                    "course_id": web.get("courseId"),
-                    "class_id": web.get("clazzId"),
-                    "publish_time": web.get("content"),
-                    "url": web.get("url"),
-                })
-                # 登记 作业id -> 详情链接，get_homework(work_id) 可直接命中
-                if web.get("examOrWorkId") and web.get("url"):
-                    from . import work as _work
-                    _work._LIST_CACHE.setdefault(str(web["examOrWorkId"]),
-                                                 web["url"])
-                    if web.get("title"):
-                        _work._WORK_TITLES.setdefault(urljoin(_work.MOOC1, web["url"]), web["title"])
-                return base
-        except (ValueError, TypeError, KeyError):
-            pass
+            atts = json.loads(atts)
+        except ValueError:
+            atts = []
+    entries = []
+    for index, att in enumerate(atts if isinstance(atts, list) else []):
+        web = att.get("att_web") if isinstance(att, dict) else None
+        if not isinstance(web, dict):
+            continue
+        kind, wid = web.get("examOrWork"), web.get("examOrWorkId")
+        if not kind and not wid and str(att.get("attachmentType")) != "25":
+            continue
+        entry = {**base, "type": kind or "work", "title": web.get("title"), "homework_id": wid,
+                 "course_id": web.get("courseId"), "class_id": web.get("clazzId"),
+                 "publish_time": web.get("content"), "url": web.get("url")}
+        if expand:
+            entry["attachment_index"] = index
+        if wid and entry["url"]:
+            from . import work as _work
+            _work._LIST_CACHE.setdefault(str(wid), entry["url"])
+            if entry["title"]:
+                _work._WORK_TITLES.setdefault(urljoin(_work.MOOC1, entry["url"]), entry["title"])
+        entries.append(entry)
+        if not expand:
+            break
+    if entries:
+        return entries
     base["content"] = (item.get("content") or "")[:500]
     imgs = item.get("imgs") or []
     if imgs:
         base["images"] = [i.get("imgUrl") for i in imgs if i.get("imgUrl")]
-    return base
+    return [base]
 
 
-def notice_page(client, folder_uuid, keyword="", after=""):
+def raw_notice_page(client, folder_uuid, keyword="", after=""):
     _ensure_session(client)
     notices = _raw_notices(client, folder_uuid, keyword, after).get("notices") or {}
     items = notices.get("list") or []
     following = str(notices.get("lastGetId") or "")
-    if _as_bool(notices.get("lastPage")) or not items or following == after:
+    finished = _as_bool(notices.get("lastPage"))
+    warning = ""
+    if "lastPage" in notices and not finished and not following and items:
+        warning = "平台标有下一页但缺少分页位置，后续通知未核对"
+    if finished:
         following = ""
-    return [_parse_notice(item) for item in items], following
+    return items, following, warning
+
+
+def notice_page(client, folder_uuid, keyword="", after="", *, expand=False):
+    items, following, warning = raw_notice_page(client, folder_uuid, keyword, after)
+    return [row for item in items for row in _notice_entries(item, expand)], following, warning
+
+
+def named_notices(client, folder_name, keyword, limit, unread_only):
+    folder_uuid = ""
+    if folder_name:
+        folders = list_folders(client)
+        match = next((f for f in folders if f["name"] == folder_name), None)
+        if match is None:
+            raise ChaoxingError(f"没有叫 {folder_name!r} 的文件夹，现有: {[f['name'] for f in folders]}")
+        folder_uuid = match["uuid"]
+    return list_notices(client, folder_uuid, keyword, limit, unread_only)
 
 
 def list_notices(client: ChaoxingClient, folder_uuid: str = "", keyword: str = "",
                  limit: int = 50, unread_only: bool = False) -> list[dict]:
     """拉取通知列表（自动翻页到 limit 条），归一化输出。"""
-    out, last_value = [], ""
+    out, last_value, seen = [], "", set()
     for _ in range(20):  # 翻页保护
-        rows, last_value = notice_page(client, folder_uuid, keyword, last_value)
+        rows, last_value, _ = notice_page(client, folder_uuid, keyword, last_value)
         for parsed in rows:
             if unread_only and parsed.get("is_read"):
                 continue
@@ -138,6 +161,7 @@ def list_notices(client: ChaoxingClient, folder_uuid: str = "", keyword: str = "
         if len(out) >= limit:
             out = out[:limit]
             break
-        if not last_value:
+        if not last_value or last_value in seen:
             break
+        seen.add(last_value)
     return out

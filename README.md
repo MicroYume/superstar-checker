@@ -12,6 +12,8 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pip install -e .
 ```
 
+只用命令行也能查成绩、导出 HTML 和 PDF。Windows 便携版解压后直接看下方的 [PowerShell 用法](#windows-powershell)，无需创建虚拟环境。
+
 ## MCP 客户端配置
 
 将示例路径替换为安装后的 `superstar-checker-mcp.exe` 的实际路径：
@@ -35,12 +37,16 @@ python -m venv .venv
 | `get_chapters` | 章节树，标注每节任务数与完成状态 |
 | `study_chapter` | 文档/阅读打卡（秒级）；`include_videos=true` 时同步刷视频（真实时长，慎用） |
 | `start_studying` | **后台刷整门课**：视频按真实时长 1x 播放，不跳进度；立即返回 |
-| `study_status` | 后台任务实时进度（当前章节/视频、已处理数量） |
+| `study_status` | 后台进度。`video_quizzes` 单列本次任务处理视频时读到的互动题成绩 |
 | `stop_studying` | 优雅停止，进度保留在服务端，下次自动续播 |
 | `get_inbox_folders` | **收件箱文件夹列表**（自建文件夹 + 各夹通知数/未读数） |
+| `archive_completed_notice` | 核对默认收件箱的一条作业通知，支持预览。确认已交后可移入「已完成作业」，并检查移动结果 |
 | `get_inbox_notices` | **收件箱通知**（支持按文件夹名/关键字/未读过滤）。老师的作业/测验通知解析为结构化条目：作业名、课程/班级/作业 ID、发布时间、直达链接、已读状态；普通通知返回发件人+正文 |
 | `get_homeworks` | "作业"栏列表（标题/状态/截止时间；很多课程此处为空） |
-| `get_todos` | 汇总在读课程的作业栏、收件箱和章节测验，按截止时间排序，支持按日期范围查询 |
+| `get_todos` | 核对收件箱里的未完成作业，或汇总在读课程的作业和章节测验。支持按截止日期筛选 |
+| `get_video_quizzes` | 分批扫描视频互动题，包含已完成章节和已通过的视频 |
+| `get_video_quiz_questions` | 只读查看视频题目、弹出时间、选项、保存答案和判定依据 |
+| `answer_video_quiz` | 提交一道视频互动题并回读，支持按需原样复核 |
 | `get_quizzes` | **扫描章节测验**（本课程作业的实际存在形式，隐藏在章节任务点里，自带 enc 签名）。逐章扫描有增量缓存，量大时分批调用 |
 | `get_quiz_questions` | 查看章节测验题目（只读）。题干/选项已自动破解超星字体反爬，返回正常中文 |
 | `get_homework` | 抓取"作业"栏作业的题目（同样支持字体反爬解码） |
@@ -48,8 +54,8 @@ python -m venv .venv
 | `review_question_markdown` | 导出 Markdown 后，让有视觉能力的 AI 分批核对题干、选项字母和配图 |
 | `save_homework` | 暂存后重新打开草稿，逐题逐空核对。结果标出空白、不一致和无法读取的位置。正式提交仍由你在学习通完成 |
 | `diagnose_homework` | 按题号检查配图、填空框和最近一次暂存结果，生成可直接转发的问题报告 |
-| `get_homework_score` | 已批阅作业的得分与正确答案 |
-| `export_mistakes` | 将一份已批阅作业中明确判错的题导出成 Markdown，题图保存在同目录的 `images/` 中 |
+| `get_homework_score` | 查看本次作答的总分、来源、逐题得分与答案 |
+| `export_mistakes` | 把错题和部分得分题导出为 Markdown，题图保存在同目录的 `images/` 中 |
 | `get_materials` | 章节附件（PPT/PDF/视频）下载直链 |
 
 单选传 `"A"`，多选传 `"ABD"`，判断传 `"true"` 或 `"false"`，简答和论述传纯文本。多空题按页面顺序传列表，如 `{"q1": ["|x|", "电流"]}`。旧写法 `{"q1": "电压|电流"}` 也可用。答案本身含竖线时请用列表。
@@ -64,8 +70,13 @@ python -m venv .venv
 
 ## 汇总各门课的待办、复习已批阅的错题
 
-- **查待办**　说「查我本周要交的作业，把截止时间未知的另列」。`get_todos` 接受 `due_from`、`due_to`（YYYY-MM-DD，含首尾）。提交状态缺失时标为“待确认”。把返回的 `next` 原样传给 `cursor` 续查，直到 `complete=true`。以最后一批清单为准，同一项会随作业栏回报的状态更新。每个文件夹最多读取 20 页通知，每门课的作业栏最多读取 10 页，读取受限时结果会附上说明。
-- **导出错题**　说「把这份已批阅作业的错题导出到 Obsidian」。结果给出 `markdown_path`、判错/判对/半对/未知计数。把包含 `错题本.md` 和 `images/` 的整个文件夹复制进笔记库即可。只看到答案差异、平台未给出明确判错标记的题不会收入。
+- **查收件箱作业**　说「查收件箱里还没交的作业」。AI 调用 `get_todos(scope="inbox")`，读取默认收件箱和自建文件夹，包括已读通知和非在读课程。重复通知合并后，工具对照课程作业栏核实提交状态，已交或待批阅的作业会从清单移除。找不到对应课程、班级或作业的通知保留为“待确认”。
+- **查在读课程待办**　说「查我本周要交的作业，把截止时间未知的另列」。默认范围还会查章节测验。两种查询都接受 `due_from`、`due_to`（YYYY-MM-DD，含首尾）。把返回的 `next` 原样传给 `cursor` 续查，直到 `complete=true`，以最后一批清单为准。每个文件夹最多读取 20 页通知，每门课的作业栏最多读取 10 页，读取受限时结果会附上说明。
+- **查指定课程**　向 `get_todos` 同时传入 `course_id` 和 `class_id`，也能查看非在读班级。工具会单独读取作业栏，即使章节测验列表为空也能找到作业。
+- **查作业成绩**　`get_homeworks` 中的 `is_reviewed` 只反映列表是否写明已批阅。列表显示「已完成」时也可以查 `get_homework_score`。传入该行的 `answer_id` 作为 `work_answer_id` 可指定作答记录。
+- **导出错题**　说「把这份作业的错题和部分得分题导出到 Obsidian」。把包含 `错题本.md` 和 `images/` 的整个文件夹复制进笔记库即可。优先使用批阅标记。无标记时，只有实得分和满分都明确有效才按分数判断。无法判定的题列在 `unknown_reasons`，附题号和原因。
+
+查分结果中的 `list_status` 保留已读取的作业栏原文，`review_source` 标明批阅依据。`total_score` 优先使用详情页总分（`record-detail`），缺失时只采用能按作答编号唯一匹配的历史成绩（`record-list`）。`total_score_source` 标明来源。总分留空时查看 `score_note`，`attempt_scores` 仅供查看历次成绩。
 
 ## 提取题目与导出文件
 
@@ -83,6 +94,10 @@ python -m venv .venv
 
 ## 收件箱用法（查作业的主要方式）
 
+说「查作业」或「查收件箱里还没交的作业」即可获得待办报表。第一行显示北京时间的核验时刻和变动摘要。主表按截止时间排序，日期旁显示剩余天数或小时，不足 72 小时加粗。只有倒计时的期限会标明按倒计时推算。老师只写日期时会注明具体时刻未知。可选练习单列，已交待批、参考资料和待确认项放在底部。
+
+同一 MCP 进程会比较同账号、同课程范围和同日期条件的完整查询，在新增任务名后标 🆕。首次查询或读取不全时，首行会说明比较情况。
+
 老师布置作业走"通知"渠道，收件箱里作业类通知自带结构化附件（作业 ID + 直达链接）：
 
 ```bat
@@ -95,10 +110,56 @@ python -m venv .venv
 接 MCP 后一句话即可：**「看看我收件箱里有没有没读的作业通知，整理成清单」**——AI 会调
 `get_inbox_folders` + `get_inbox_notices(unread_only=true)`，按课程归并输出。
 
+## 视频里的互动题
+
+可以对 AI 说「查这门课的视频互动题，已经看完的章节也查，列出未答、答错和待确认的题」。扫描和读题都只读，后台学习也只查成绩。视频是否通过看 `video_passed`，缺失时显示“未确认通过”。互动题成绩单独看 `score.right` 和 `score.total`。
+
+1. 用 `get_video_quizzes` 扫描课程。每批默认查 3 节，把 `next` 传给 `cursor`，直到 `complete=true`。合并每批的 `videos` 和 `errors`。读取失败的章节需要另行核对。
+2. 用 `get_video_quiz_questions` 查看指定视频。传入课程的 `course_id`、`class_id`、`cpi` 和扫描结果里的 `knowledge_id`、`video_id`。每题包含弹出时间、题干、带字母的选项、配图、云端答案和判定依据。
+3. 确定要作答时，用 `answer_video_quiz` 在上述参数外传入 `question_id`（题目的 `id`）及 `answer`。单选和判断按页面的选项字母填写，多选可写 `AC` 或 `A,C`。**这会向学习通提交一道视频互动题。** 返回的 `verified` 表示答案回读一致，`is_right` 表示平台本次判定。回读失败时先重新读题，避免重复提交。
+
+累计答对数属于整段视频。比如三题已答两题，累计答对两题，可以确定这两题都对。若三题都答了、累计答对两题，且缺少逐题记录，工具会把无法确定的题列为 `unknown`。满分且数据完整时直接跳过。逐题记录按账号和视频隔离，保存在 `~/.superstar-checker/video-quiz/`，只存摘要和判定，改题、改选项或改答案后旧判定失效。
+
+需要复核某道待确认题时，明确告诉 AI「用云端原答案复核这一题」。调用时传 `recheck=true` 并省略 `answer`。**复核会原样重交一次**，可能计入作答次数。已判定的题会跳过。普通作业和章节测验仍只暂存，由本人手动提交。
+
 ## 刷课协议（重要）
 
 `start_studying` 按实际时长在后台推进视频进度，完成状态以学习通的响应为准。
-用 `study_status` 查看进度，用 `stop_studying` 暂停任务。
+用 `study_status` 查看进度，用 `stop_studying` 暂停任务。后台只处理未完成章节，互动题成绩是开始处理各视频时的快照。查全课或刷新答题后的成绩时用 `get_video_quizzes`。
+
+## Windows PowerShell
+
+在项目或便携版目录中打开 PowerShell。先使用 `courses` 查到课程、班级和 `cpi`，再用 `homeworks` 取 `work_id`、`detail_url` 和 `answer_id`。下面用示例编号和链接演示，请换成实际值。
+
+```powershell
+.\superstar-checker.ps1 courses
+.\superstar-checker.ps1 homeworks 12 34 56
+.\superstar-checker.ps1 todos --course-id 12 --class-id 34
+.\superstar-checker.ps1 homework-score 12 34 56 78
+.\superstar-checker.ps1 homework-score 12 34 56 78 --work-answer-id 90
+.\superstar-checker.ps1 export-mistakes 12 34 56 78
+$url = 'https://mooc1.chaoxing.com/work/view?workId=78&answerId=90&courseId=12'
+.\superstar-checker.ps1 homework 78 $url
+.\superstar-checker.ps1 export-questions $url --output html
+.\superstar-checker.ps1 export-questions $url --output pdf --start 2 --limit 3 --filename '复习练习'
+```
+
+Windows PowerShell 5.1 会在旧版 `.cmd` 入口拆开含 `&` 的链接。使用上面的 `.ps1`，或直接调用 Python。旧便携版 `v1.1.0` 可用第一条命令读取完整链接。新命令需要本次更新后的程序。
+
+```powershell
+.\runtime\python.exe -B -m superstar_checker.cli homework 78 $url
+.\.venv\Scripts\python.exe -B -m superstar_checker.cli homework 78 $url
+```
+
+| 操作 | 命令行 | MCP |
+|---|---|---|
+| 查成绩、导出错题本 | `homework-score`、`export-mistakes` | `get_homework_score`、`export_mistakes` |
+| 导出原题 HTML / PDF | `export-questions`，需要完整链接和格式 | `extract_questions` |
+| 原题 Markdown 导出与视觉复核 | 需使用具备视觉能力的 MCP 客户端 | `extract_questions`、`review_question_markdown` |
+| 视频互动题 | `video-quizzes`、`video-quiz`、`video-answer` | `get_video_quizzes`、`get_video_quiz_questions`、`answer_video_quiz` |
+| 暂存草稿 | 需使用 MCP | `save_homework`，正式提交由本人在学习通完成 |
+
+查成绩和导出错题时可用 `--work-answer-id` 指定作答编号。省略时会在该课程的作业栏查找，最多读取 10 页。只读作业仍可查看和导出。运行 `.\superstar-checker.ps1 --help` 可查看所有命令。
 
 ## CLI 自测
 
@@ -114,6 +175,9 @@ python -m venv .venv
 .venv\Scripts\superstar-checker.exe homeworks <course_id> <class_id> <cpi>
 .venv\Scripts\superstar-checker.exe todos --due-from 2026-12-01 --due-to 2026-12-06
 .venv\Scripts\superstar-checker.exe export-mistakes <course_id> <class_id> <cpi> <work_id> --work-answer-id <answer_id>
+.venv\Scripts\superstar-checker.exe video-quizzes <course_id> <class_id> <cpi> --cursor 0 --max-chapters 3
+.venv\Scripts\superstar-checker.exe video-quiz <course_id> <class_id> <cpi> <knowledge_id> <video_id>
+.venv\Scripts\superstar-checker.exe video-answer <course_id> <class_id> <cpi> <knowledge_id> <video_id> <question_id> --answer AC  :: 实际提交，原样复核将 --answer AC 换成 --recheck
 .venv\Scripts\superstar-checker.exe quizzes <course_id> <class_id> <cpi> --max-chapters 40   :: 扫描章节测验
 .venv\Scripts\superstar-checker.exe quiz <course_id> <class_id> <cpi> <knowledge_id> <jobid> :: 看测验题目
 .venv\Scripts\superstar-checker.exe homework <work_id> <detail_url>
