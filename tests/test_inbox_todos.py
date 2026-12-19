@@ -126,13 +126,15 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([i["title"] for i in notice.list_notices(self.client)], ["第一项考试"])
 
     async def test_paging_caps_name_folder_and_course(self):
-        pages = iter(range(1, 21))
+        page_cap = 20
+        pages = iter(range(1, page_cap + 1))
         self.pages.side_effect = lambda client, folder, keyword, after: {"notices": {
             "list": [assignment(1, 10, "target", "原通知")] if folder else [],
             "lastPage": not folder, "lastGetId": str(next(pages)) if folder else "",
         }}
         self.works.side_effect = lambda client, cid, clazz, cpi, *, page: [row(str(page), "未交")]
-        result = await self.scan()
+        with patch.object(notice, "MAX_NOTICE_PAGES", page_cap):
+            result = await self.scan()
         self.assertEqual(result["items"][0]["status"], "待确认")
-        self.assertTrue(any("归档" in w and "20 页" in w for w in result["warnings"]))
+        self.assertTrue(any("归档" in w and f"{page_cap} 页" in w for w in result["warnings"]))
         self.assertTrue(any("甲作业栏" in w and "10 页" in w for w in result["warnings"]))

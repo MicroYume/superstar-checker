@@ -7,7 +7,7 @@ from io import BytesIO
 
 from PIL import Image, ImageOps
 
-from .client import ChaoxingError
+from .client import ChaoxingError, SessionExpired
 from .question_tables import table_text
 from .work import is_chaoxing_url
 
@@ -16,24 +16,45 @@ _DATA_IMAGE = re.compile(r"^data:image/(?:png|jpeg|gif|webp);base64,", re.I)
 
 
 class QuestionImages:
-    def __init__(self, client, *, count: int, budget: int):
+    def __init__(self, client, *, count: int, budget: int, preview: bool = False):
         self.client = client
+        self.preview = preview
+        self.owner = str(client.uid) if preview else None
+        self.failures: dict[str, str] = {}
+        self.deferred = False
+        self.budget = budget
         self.remaining = budget
         self.count = count
         self.assets: dict[str, bytes | None] = {}
 
     def get(self, url: str) -> bytes | None:
+        self.deferred = False
         if url not in self.assets:
             if len(self.assets) >= self.count or self.remaining <= 0:
                 return None
+            reason = "图片格式不支持或解码失败"
             try:
                 data = self._read(url)
-                asset = self._prepare_png(data) if data else None
-            except (ChaoxingError, OSError, ValueError, binascii.Error, Image.DecompressionBombError):
+                if not data:
+                    reason = "图片地址不受支持或下载失败" if url else "缺少图片地址"
+                asset = self._prepare_png(data) if data and len(data) <= _IMAGE_LIMIT else None
+                if asset and self.preview:
+                    asset = preview_png(asset)
+            except SessionExpired:
+                if self.preview:
+                    raise
+                reason, asset = "登录已失效", None
+            except ChaoxingError:
+                reason, asset = "图片下载失败或超过下载限制", None
+            except (OSError, ValueError, binascii.Error, Image.DecompressionBombError):
                 asset = None
             if asset is not None and len(asset) <= self.remaining:
                 self.remaining -= len(asset)
+            elif self.preview and asset and len(asset) <= self.budget:
+                self.deferred = True
+                return None
             else:
+                self.failures[url] = "图片超过预览大小限制" if asset else reason
                 asset = None
             self.assets[url] = asset
         return self.assets[url]
@@ -46,7 +67,7 @@ class QuestionImages:
                 return base64.b64decode(encoded, validate=True)
         elif is_chaoxing_url(url):
             response = self.client.follow(
-                url, allow_url=is_chaoxing_url, max_bytes=_IMAGE_LIMIT,
+                url, allow_url=is_chaoxing_url, max_bytes=_IMAGE_LIMIT, expected_uid=self.owner,
                 headers={"Referer": "https://mooc1.chaoxing.com/"})
             if response.status_code == 200:
                 return response.content
@@ -67,7 +88,22 @@ class QuestionImages:
             return output.getvalue()
 
 
-def number_parts(question: dict):
+def preview_png(data: bytes) -> bytes:
+    """仅放大对话预览。长条图先限制长边，再给短边补白。"""
+    with Image.open(BytesIO(data), formats=("PNG",)) as image:
+        if min(image.size) >= 32:
+            return data
+        ratio = min(32 / min(image.size), 1600 / max(image.size))
+        size = tuple(max(1, round(n * ratio)) for n in image.size)
+        enlarged = image.convert("RGBA").resize(size, Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", tuple(max(32, n) for n in size), "white")
+        canvas.alpha_composite(enlarged, ((canvas.width - size[0]) // 2, (canvas.height - size[1]) // 2))
+        output = BytesIO()
+        canvas.save(output, "PNG")
+        return output.getvalue()
+
+
+def number_parts(question: dict, *, keep_missing=False):
     """给一题的各处图片编号，保持所在题干或选项。"""
     number = 0
     def number_area(parts):
@@ -80,7 +116,7 @@ def number_parts(question: dict):
                 caption = number_area(part["caption"])
                 rows = [[{**cell, "parts": number_area(cell["parts"])} for cell in row] for row in part["rows"]]
                 numbered.append({**part, "caption": caption, "rows": rows})
-            elif "text" in part:
+            elif "text" in part and not (keep_missing and "url" in part):
                 numbered.append(part["text"])
             else:
                 number += 1

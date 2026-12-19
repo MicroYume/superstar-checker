@@ -1,6 +1,6 @@
 # superstar-checker
 
-超星学习通 MCP 服务器。支持查询课程和作业、将题目导出为 HTML、PDF 或 Markdown、暂存答案、查询成绩和获取课件。
+超星学习通 MCP 服务器。支持查询课程、作业、考试和成绩，获取课件，暂存答案，以及将题目导出为 HTML、PDF 或 Markdown。
 也可启动视频和文档学习任务。MCP 服务通过 HTTP 请求访问学习通，扫码登录可在浏览器或原生窗口显示二维码。
 
 ## 安装
@@ -41,15 +41,18 @@ python -m venv .venv
 | `stop_studying` | 优雅停止，进度保留在服务端，下次自动续播 |
 | `get_inbox_folders` | **收件箱文件夹列表**（自建文件夹 + 各夹通知数/未读数） |
 | `archive_completed_notice` | 核对默认收件箱的一条作业通知，支持预览。确认已交后可移入「已完成作业」，并检查移动结果 |
-| `get_inbox_notices` | **收件箱通知**（支持按文件夹名/关键字/未读过滤）。老师的作业/测验通知解析为结构化条目：作业名、课程/班级/作业 ID、发布时间、直达链接、已读状态；普通通知返回发件人+正文 |
-| `get_homeworks` | "作业"栏列表（标题/状态/截止时间；很多课程此处为空） |
-| `get_todos` | 核对收件箱里的未完成作业，或汇总在读课程的作业和章节测验。支持按截止日期筛选 |
+| `get_inbox_notices` | 按文件夹、标题、课程名、课程编号或未读状态查通知。作业使用 `homework_id`，考试使用 `exam_id`，已读状态仅表示通知是否打开过 |
+| `get_homeworks` | 按班级查看作业、状态和截止时间。`page` 从 1 开始 |
+| `get_todos` | 汇总在读课程待办，核对各班级的作业和考试通知。可选全历史查询和截止日期筛选 |
+| `get_exams` | 只读查看指定班级的考试列表、平台状态、截止时间和成绩查看入口是否可用 |
+| `get_exam_score` | 按考试编号查询已交试卷的本次成绩，未显示分数时返回原因 |
 | `get_video_quizzes` | 分批扫描视频互动题，包含已完成章节和已通过的视频 |
 | `get_video_quiz_questions` | 只读查看视频题目、弹出时间、选项、保存答案和判定依据 |
 | `answer_video_quiz` | 提交一道视频互动题并回读，支持按需原样复核 |
 | `get_quizzes` | **扫描章节测验**（本课程作业的实际存在形式，隐藏在章节任务点里，自带 enc 签名）。逐章扫描有增量缓存，量大时分批调用 |
 | `get_quiz_questions` | 查看章节测验题目（只读）。题干/选项已自动破解超星字体反爬，返回正常中文 |
-| `get_homework` | 抓取"作业"栏作业的题目（同样支持字体反爬解码） |
+| `get_homework` | 从作业栏或作业通知读题，按页面顺序返回题号、题干、选项和配图 |
+| `get_question_images` | 接着读下一批图片，或按题号、题目 ID 重新看图 |
 | `extract_questions` | 提取作业或章节测验，可选离线 HTML、PDF、Markdown 或在对话中查看 |
 | `review_question_markdown` | 导出 Markdown 后，让有视觉能力的 AI 分批核对题干、选项字母和配图 |
 | `save_homework` | 暂存后重新打开草稿，逐题逐空核对。结果标出空白、不一致和无法读取的位置。正式提交仍由你在学习通完成 |
@@ -59,6 +62,16 @@ python -m venv .venv
 | `get_materials` | 章节附件（PPT/PDF/视频）下载直链 |
 
 单选传 `"A"`，多选传 `"ABD"`，判断传 `"true"` 或 `"false"`，简答和论述传纯文本。多空题按页面顺序传列表，如 `{"q1": ["|x|", "电流"]}`。旧写法 `{"q1": "电压|电流"}` 也可用。答案本身含竖线时请用列表。
+
+## 从通知读题和看图
+
+对 AI 说「从收件箱找到电路课的作业 1，读完全部题图，按原题号列出选项」。
+
+- 用 `get_inbox_notices(course_name="电路")` 找到 `type="work"` 的通知，把 `homework_id` 传给 `get_homework(work_id="78")`。也可直接传作业通知的 `url` 作为 `detail_url`。工具按课程、班级和作业号匹配作业栏，支持明确标记为作业的 `intoexamorwork` 通知。
+- 多个班级共用作业号时，传 `get_homework(work_id="78", course_id="12", class_id="34")`，或用 `get_courses`、`get_homeworks` 取对应班级的 `detail_url`。示例编号请换成实际值。
+- `number` 表示网页题序，`id` 用于暂存。`stem` 和 `choices` 中的 `[图1]` 是本题第 1 张图。`image_map` 按图像块顺序列出每张图的题号、图号和位置，重复图片只传一次。选项字母缺失或有冲突时，查看 `warning` 并对照原页。
+- 作业、章节测验和对话提取每批最多读取 12 张不同图片，单图下载上限 4 MiB，整批预览上限 8 MiB。把 `next` 原样传给 `get_question_images(cursor=...)`，直到 `complete=true`。同一题也能分批读。`unavailable_images` 只记录本批实际读取失败的图片。需要单独重看第 7 题时可用 `get_question_images(work_id="78", question_number=7)`，章节测验用 `jobid` 作为 `work_id`。
+- `get_homework` 默认读整份作业。可传 `start` 和 `limit` 选题，读完这批配图后按 `next_start` 继续。暂存仍需整份答案。MCP 使用学习通会话读取图片，直接打开图片链接可能遇到 403。小图预览短边至少 32 像素。页面附带的公式源码会随题目显示，纯图片公式仍需看图。
 
 ## 作业暂存漏空、题图看不到时怎么查
 
@@ -70,9 +83,11 @@ python -m venv .venv
 
 ## 汇总各门课的待办、复习已批阅的错题
 
-- **查收件箱作业**　说「查收件箱里还没交的作业」。AI 调用 `get_todos(scope="inbox")`，读取默认收件箱和自建文件夹，包括已读通知和非在读课程。重复通知合并后，工具对照课程作业栏核实提交状态，已交或待批阅的作业会从清单移除。找不到对应课程、班级或作业的通知保留为“待确认”。
-- **查在读课程待办**　说「查我本周要交的作业，把截止时间未知的另列」。默认范围还会查章节测验。两种查询都接受 `due_from`、`due_to`（YYYY-MM-DD，含首尾）。把返回的 `next` 原样传给 `cursor` 续查，直到 `complete=true`，以最后一批清单为准。每个文件夹最多读取 20 页通知，每门课的作业栏最多读取 10 页，读取受限时结果会附上说明。
+- **查收件箱作业**　说「查收件箱里还没交的作业」。AI 调用 `get_todos(scope="inbox")`，读取默认收件箱和自建文件夹，包括已读通知和非在读课程。重复通知按课程、班级、类型和编号合并。作业对照作业栏，考试对照考试栏。已交和待批阅的作业列入核验说明。
+- **查跨课程待办**　默认 `scope="all"` 查在读班级的作业栏和章节测验，并核对所有文件夹里各班级的作业和考试通知。非在读班级默认只核对通知对应的任务。需要连没有通知的历史作业和章节测验一起查时，传 `scope="full"`。
+- **续查和日期筛选**　中途默认只显示 `phase`、`progress` 等进度。把 `next` 原样传给 `get_todos(cursor=...)`，直到 `complete=true`，用最后一批的 `report_markdown` 汇报。默认省略任务链接。首次传 `compact=false` 可查看每批累计结果和任务链接，命令行用 `todos --include-links` 保留链接。`due_from`、`due_to` 使用 YYYY-MM-DD，含首尾。每个文件夹最多读取 200 页通知，每门课的作业栏最多读取 10 页，读取受限时结果会附上说明。
 - **查指定课程**　向 `get_todos` 同时传入 `course_id` 和 `class_id`，也能查看非在读班级。工具会单独读取作业栏，即使章节测验列表为空也能找到作业。
+- **查考试和成绩**　说「查这门课的考试和截止时间」。`get_exams` 接受 `course_id`、`class_id` 和 `cpi`，也能查没有收件箱通知的考试。需要查分时，选择 `can_view_result=true` 的记录，把上述三个参数和 `exam_id` 传给 `get_exam_score`。成绩页未显示本次分数时，`score` 为空，原因见 `score_note`。
 - **查作业成绩**　`get_homeworks` 中的 `is_reviewed` 只反映列表是否写明已批阅。列表显示「已完成」时也可以查 `get_homework_score`。传入该行的 `answer_id` 作为 `work_answer_id` 可指定作答记录。
 - **导出错题**　说「把这份作业的错题和部分得分题导出到 Obsidian」。把包含 `错题本.md` 和 `images/` 的整个文件夹复制进笔记库即可。优先使用批阅标记。无标记时，只有实得分和满分都明确有效才按分数判断。无法判定的题列在 `unknown_reasons`，附题号和原因。
 
@@ -98,13 +113,20 @@ python -m venv .venv
 
 同一 MCP 进程会比较同账号、同课程范围和同日期条件的完整查询，在新增任务名后标 🆕。首次查询或读取不全时，首行会说明比较情况。
 
-老师布置作业走"通知"渠道，收件箱里作业类通知自带结构化附件（作业 ID + 直达链接）：
+`get_todos` 的 `items` 列出未完成或待确认的作业和章节测验，`exams` 单列通知关联的考试及其状态。`report_group` 和 `report_status` 与报表的最终分组和说明一致，例如标明无需提交的资料即使平台显示未交，也会列入核验说明。跨课程查询还会把类型缺失或编号冲突的通知列在 `unclassified`。找不到对应班级、列表缺少编号或读取失败时，报表会写明原因。遇到同班同名但编号不同的作业，只提示另一份作业的状态，原通知保留为待确认。
+
+`get_inbox_notices` 默认查默认收件箱。`folder_name` 指定文件夹，`keyword` 搜标题或课程名，`course_name` 匹配课程名片段，`course_id` 精确匹配编号。匹配后再截取 `limit` 条。原始通知各自保留，方便按通知编号归档。
+
+程序读取 MCP 的课程、章节、作业、章节测验、资料、考试、文件夹和通知列表时，首个文本块是完整 JSON 数组，也可读取 `structuredContent.result`。含图作业的首个文本块是完整 JSON 对象，后面依次是图像块。
 
 ```bat
 .venv\Scripts\superstar-checker.exe inbox-folders          :: 文件夹列表
 .venv\Scripts\superstar-checker.exe inbox --folder "课程通知"
 .venv\Scripts\superstar-checker.exe inbox --folder "课程通知" --unread
-.venv\Scripts\superstar-checker.exe inbox --kw 作业         :: 全收件箱按关键字搜
+.venv\Scripts\superstar-checker.exe inbox --kw 作业         :: 默认收件箱按关键词搜
+.venv\Scripts\superstar-checker.exe inbox --course-name 电路
+.venv\Scripts\superstar-checker.exe homework 78 --course-id 12 --class-id 34
+.venv\Scripts\superstar-checker.exe todos --scope full
 ```
 
 接 MCP 后一句话即可：**「看看我收件箱里有没有没读的作业通知，整理成清单」**——AI 会调
@@ -134,6 +156,8 @@ python -m venv .venv
 ```powershell
 .\superstar-checker.ps1 courses
 .\superstar-checker.ps1 homeworks 12 34 56
+.\superstar-checker.ps1 exams 12 34 56
+.\superstar-checker.ps1 exam-score 12 34 56 78
 .\superstar-checker.ps1 todos --course-id 12 --class-id 34
 .\superstar-checker.ps1 homework-score 12 34 56 78
 .\superstar-checker.ps1 homework-score 12 34 56 78 --work-answer-id 90
@@ -153,7 +177,8 @@ Windows PowerShell 5.1 会在旧版 `.cmd` 入口拆开含 `&` 的链接。使�
 
 | 操作 | 命令行 | MCP |
 |---|---|---|
-| 查成绩、导出错题本 | `homework-score`、`export-mistakes` | `get_homework_score`、`export_mistakes` |
+| 查考试列表和成绩 | `exams`、`exam-score` | `get_exams`、`get_exam_score` |
+| 查作业成绩、导出错题本 | `homework-score`、`export-mistakes` | `get_homework_score`、`export_mistakes` |
 | 导出原题 HTML / PDF | `export-questions`，需要完整链接和格式 | `extract_questions` |
 | 原题 Markdown 导出与视觉复核 | 需使用具备视觉能力的 MCP 客户端 | `extract_questions`、`review_question_markdown` |
 | 视频互动题 | `video-quizzes`、`video-quiz`、`video-answer` | `get_video_quizzes`、`get_video_quiz_questions`、`answer_video_quiz` |
@@ -195,7 +220,7 @@ Windows PowerShell 5.1 会在旧版 `.cmd` 入口拆开含 `&` 的链接。使�
 
 ## 已知限制
 
-- 考试（exam）不支持：签名参数依赖页面内 iframe，纯 HTTP 不可靠
+- 考试查询只读取学生考试列表和可查看的成绩页。课程没有提供列表入口或历史班级已从课程列表移除时，相关通知会显示为待确认。
 - **开了双因子验证（`containTwoFactorLogin`）的账号不支持扫码登录**——直接报错让你走密码登录，
   没有做二次验证页那套流程
 - 成绩查询适用于已批阅作业
@@ -210,8 +235,8 @@ Windows PowerShell 5.1 会在旧版 `.cmd` 入口拆开含 `&` 的链接。使�
 |---|---|
 | `启动刷课.bat` | 输入课程、班级和 cpi，启动后台学习任务 |
 | `停止刷课.bat` | 停止后台刷课（进度保留在服务端，下次自动续播） |
-| `扫码登录.bat` | 浏览器里显示二维码，学习通扫一扫即可，全程不输入密码 |
-| `扫码登录命令行.bat` | 无浏览器兜底：Win32 原生像素窗口显示二维码 |
+| `扫码登录（浏览器）.bat` | 在默认浏览器中打开本地二维码页面 |
+| `扫码登录（独立窗口）.bat` | 直接弹出 Windows 二维码窗口，无需浏览器 |
 | `登录超星.bat` | 交互式登录（密码 `*` 回显，不经过任何对话） |
 | `退出登录.bat` | 清除会话（换账号用：先退出再点登录） |
 
@@ -224,20 +249,19 @@ MCP 进程会自动感知磁盘会话变化（登出/换号后无需重启）。
 确认切换会替换本地会话；如果正在后台刷课，切换前会先停止刷课。此提示只是保护单账号会话，
 本项目不支持多账号同时登录或同时刷课。
 
-双击 `扫码登录.bat`，或命令行：
+要在浏览器中扫码，双击 `扫码登录（浏览器）.bat`，也可以运行下面的命令。
 
 ```bat
 .venv\Scripts\superstar-checker.exe login --qr
 ```
 
-如果浏览器打开慢、卡顿或不可用，双击 `扫码登录命令行.bat`，或运行：
+要在独立窗口中扫码，双击 `扫码登录（独立窗口）.bat`，也可以运行下面的命令。
 
 ```bat
 .venv\Scripts\superstar-checker.exe login --qr --terminal
 ```
 
-命令行模式默认打开 Win32 原生像素窗口，二维码按正方形像素绘制，不受终端字体宽高比影响；
-若原生窗口不可用，可追加 `--half-block` 使用半块字符，或追加 `--ascii` 使用纯 ASCII 兼容模式。
+`--terminal` 默认打开独立的 Windows 窗口。要在终端中直接显示二维码，可追加 `--half-block` 使用半块字符，或追加 `--ascii` 使用纯 ASCII 字符。
 
 用学习通 App 的「扫一扫」扫描二维码，在手机上确认登录。二维码约 150 秒过期，程序最多显示 4 张码。
 

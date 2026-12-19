@@ -15,10 +15,10 @@ from pydantic import BaseModel, Field
 from . import inbox_archive, materials, notice, question_markdown, session_store, study, todos, work
 from .export_files import find_export
 from .client import ChaoxingClient, ChaoxingError
-from .decode import QUESTION_TYPE_NAMES
-from .question_export import (QuestionImages, number_parts, numbered_images, parts_as_text,
-                              select_questions, write_question_file)
+from . import question_view
+from .question_export import select_questions, write_question_file
 from .study import MANAGER
+from .exam_tools import register as register_exam_tools
 from .video_quiz_tools import register as register_video_tools
 
 mcp = FastMCP(
@@ -28,6 +28,8 @@ mcp = FastMCP(
         "start_studying（后台按真实时长刷视频，study_status 查进度，stop_studying 停止）/"
         "study_chapter（文档打卡）/ (get_quizzes → get_quiz_questions → save_homework 测验) / "
         "get_inbox_folders + get_inbox_notices（收件箱作业通知整理）。"
+        "读作业时将 get_inbox_notices 的作业 homework_id 或 get_homeworks 的 work_id 传给 get_homework。"
+        "题图有 next 时用 get_question_images(cursor=next) 续读到 complete，再按 next_start 读下一组题。"
         "用户要求提取网页题目时用 extract_questions。"
         "用户问能否导出时，提供离线 HTML、PDF、Markdown（需视觉核对）和对话查看。"
         "默认用老师的作业名。用户指定命名规则时将按该规则得到的文件名传给 filename。"
@@ -37,6 +39,8 @@ mcp = FastMCP(
         "选定后用同一来源和所选 output 重调。文件导出完成后给出文件入口。"
         "汇报作业、任务、待办与日程状态时优先用 get_todos。收件箱传 scope='inbox'，指定课程传 course_id 和 class_id。"
         "按 next 查到 complete，再把 report_markdown 直接作为回复，保留首行核验时间和变动、六列表格、可选任务及核验说明。"
+        "作业看 items，考试看 exams，类型不明看 unclassified。待确认时说明 reason，勿按同名作业推断提交状态。"
+        "按课程查考试用 get_exams，查本次成绩用 get_exam_score。"
         "其他来源也按同一格式呈现。截止日期和剩余时间双显，不足72小时加粗，满24小时换算为天。错题本用 export_mistakes。"
         "视频互动题用 get_video_quizzes 和 get_video_quiz_questions。用户要求作答时才用 answer_video_quiz，"
         "复核会重交原答案，须用户明确要求。播放进度和互动题成绩分别汇报。"
@@ -72,7 +76,19 @@ def _guard(fn):
     return wrapper
 
 
-def _with_question_images(client: ChaoxingClient, result: dict) -> dict | CallToolResult:
+def _list_tool(fn):
+    """让 MCP 一次返回整个 JSON 数组，保留 Python 调用方的列表接口。"""
+    @functools.wraps(fn)
+    def as_json(*args, **kwargs):
+        data = fn(*args, **kwargs)
+        structured = {"result": data} if isinstance(data, list) else data
+        return CallToolResult(content=[_question_json(data)], structuredContent=structured)
+
+    mcp.tool(structured_output=False)(as_json)
+    return fn
+
+
+def _video_images(client: ChaoxingClient, result: dict) -> dict | CallToolResult:
     """Attach fetchable question images as MCP image blocks and retain JSON data."""
     questions = result.get("questions") if isinstance(result, dict) else None
     if not isinstance(questions, list) or not any(q.get("images") for q in questions):
@@ -114,7 +130,8 @@ def _with_question_images(client: ChaoxingClient, result: dict) -> dict | CallTo
     return CallToolResult(content=content, structuredContent=result)
 
 
-register_video_tools(mcp, lambda: get_client(), _guard, _with_question_images)
+register_exam_tools(mcp, lambda: get_client(), _guard, _list_tool)
+register_video_tools(mcp, lambda: get_client(), _guard, _video_images)
 
 
 # ---- 登录 ----
@@ -179,16 +196,16 @@ def logout() -> dict:
 
 # ---- 课程与刷课 ----
 
-@mcp.tool()
+@_list_tool
 @_guard
 def get_courses() -> Any:
-    """获取课程列表（course_id/class_id/cpi 用于后续所有课程级工具）。"""
+    """获取所有课程和班级。用 course_id/class_id/cpi 查 get_homeworks。汇总待办用 get_todos。"""
     client = get_client()
     client.ensure_login()
     return work.list_courses(client)
 
 
-@mcp.tool()
+@_list_tool
 @_guard
 def get_chapters(course_id: str, class_id: str, cpi: str) -> Any:
     """获取课程章节树，标注每个小节的任务数与完成状态。"""
@@ -282,7 +299,8 @@ async def extract_questions(
 
     来源任选一种：学习通作答页 page_url（可附 work_id）、已列出的 work_id、
     或 get_quizzes 返回的章节参数 quiz。start 是从 1 开始的题号，可用 limit 分批取题；
-    默认文本每批最多 20 题，文件默认导出剩余全部题目。filename 默认为老师的作业名；
+    文本默认每批 20 题，图片有 next 则用 get_question_images(cursor=next) 续读。next_start 是下一批题号。
+    文件默认导出剩余全部题目。filename 默认为老师的作业名；
     用户有自己的命名规则时传计算好的文件名。md 模式需要调用方有视觉能力并在导出后分批核对。
     已选格式时直接传 html、pdf、md 或 text。否则用 ask 请求选择；若收到 needs_user_choice，
     先把 question 问给用户，再按其回答重调本工具。文件模式返回路径、资源链接和摘要。
@@ -332,55 +350,20 @@ def _extract_questions(page_url, work_id, quiz, output, start, limit, filename="
                                            quiz.knowledge_id, quiz.jobid, with_content=True)
     else:
         source = work.fetch_homework(client, work_id, page_url, with_content=True)
+    if output == "text":
+        return question_view.read_questions(client, source, start, limit, compact=True)
     selected, summary = select_questions(source, output, start, limit)
-    if output != "text":
-        path = write_question_file(client, selected, summary, filename)
-        mime = {"md": "text/markdown", "html": "text/html", "pdf": "application/pdf"}[output]
-        uri = f"questions-{output}://export/{path.parent.name}"
-        return CallToolResult(content=[
-            _question_json(summary),
-            ResourceLink(type="resource_link", name=path.name, uri=uri,
-                         mimeType=mime, title=summary["title"]),
-        ])
-
-    assets = QuestionImages(client, count=12, budget=8 * 1024 * 1024)
-    compact = []
-    images = []
-    attached = {}
-    for question in selected:
-        item = {key: question[key] for key in ("number", "id", "type_name")}
-        if question["blank_count"]:
-            item["blanks"] = question["blank_count"]
-        stem, *options = number_parts(question)
-        item["stem"] = parts_as_text(stem)
-        if options:
-            item["options"] = [parts_as_text(parts) for parts in options]
-        missing = []
-        for parts in [stem, *options]:
-            for number, info in numbered_images(parts):
-                url = info["url"]
-                if url in attached:
-                    item.setdefault("image_refs", {})[number] = attached[url]
-                    continue
-                data = assets.get(url)
-                if data:
-                    attached[url] = {"number": question["number"], "image": number}
-                    label = f"第 {question['number']} 题 · 图 {number}"
-                    if info["alt"]:
-                        label += f" · {info['alt']}"
-                    images.extend((TextContent(type="text", text=label),
-                                   ImageContent(type="image", mimeType="image/png",
-                                                data=base64.b64encode(data).decode("ascii"))))
-                else:
-                    missing.append({"image": number, "alt": info["alt"]})
-        if missing:
-            item["unavailable_images"] = missing
-        compact.append(item)
-    summary["questions"] = compact
-    return CallToolResult(content=[_question_json(summary), *images])
+    path = write_question_file(client, selected, summary, filename)
+    mime = {"md": "text/markdown", "html": "text/html", "pdf": "application/pdf"}[output]
+    uri = f"questions-{output}://export/{path.parent.name}"
+    return CallToolResult(content=[
+        _question_json(summary),
+        ResourceLink(type="resource_link", name=path.name, uri=uri,
+                     mimeType=mime, title=summary["title"]),
+    ])
 
 
-def _question_json(result: dict) -> TextContent:
+def _question_json(result: dict | list) -> TextContent:
     return TextContent(type="text", text=json.dumps(result, ensure_ascii=False, separators=(",", ":")))
 
 
@@ -421,35 +404,59 @@ def review_question_markdown(export_id: str, cursor: int = 0,
 @mcp.tool()
 @_guard
 def get_todos(due_from: str = "", due_to: str = "", cursor: str = "",
-              scope: Literal["all", "inbox"] = "all", course_id: str = "", class_id: str = "") -> dict:
-    """用户问收件箱未完成作业时传 scope="inbox"，从所有文件夹的作业通知逐项核对，包括非在读课程。
-    默认 all 汇总在读课程的作业、收件箱和章节测验。日期用 YYYY-MM-DD，缺截止时间者标为未知。
-    按课程查作业可传 course_id 和 class_id。将 next 原样传给 cursor，直到 complete。
+              scope: Literal["all", "inbox", "full"] = "all", course_id: str = "", class_id: str = "",
+              compact: bool = True) -> dict:
+    """用户问收件箱未完成作业时传 scope="inbox"，逐项核对所有文件夹的作业和考试通知，包括非在读课程。
+    items 只列未完成或待确认的作业和测验。exams 单列考试，unclassified 单列类型不明的通知。
+    默认 all 查在读班级的作业、章节测验及所有班级的通知任务。full 还查非在读班级的作业栏和章节测验。
+    日期用 YYYY-MM-DD。默认中途只返回进度，首次传 compact=false 可查看累计结果和任务链接。
+    指定班级传 course_id 和 class_id，只看作业栏用 get_homeworks。将 next 原样传给 cursor，直到 complete。
     最后一批的 report_markdown 是会话报表，直接展示，保留核验时间、截止与剩余时间、表格和全部分组。"""
     client = get_client()
     client.ensure_login()
-    return todos.list_todos(client, due_from=due_from, due_to=due_to, cursor=cursor, scope=scope, course_id=course_id, class_id=class_id)
+    return todos.list_todos(client, due_from=due_from, due_to=due_to, cursor=cursor, scope=scope,
+                            course_id=course_id, class_id=class_id, compact=compact)
+
+
+@_list_tool
+@_guard
+def get_homeworks(course_id: str, class_id: str, cpi: str, page: int = 1) -> Any:
+    """用 get_courses 返回的班级参数分页查作业，page 从 1 开始。将 work_id、detail_url 传给 get_homework。
+    is_reviewed 仅表示列表明示已批阅，查实际成绩用 get_homework_score。"""
+    client = get_client()
+    client.ensure_login()
+    if page < 1:
+        raise ChaoxingError("page 从 1 开始。")
+    return work.list_homeworks(client, course_id, class_id, cpi, page=page)
 
 
 @mcp.tool()
 @_guard
-def get_homeworks(course_id: str, class_id: str, cpi: str) -> Any:
-    """获取课程作业列表。is_reviewed 仅表示列表明示已批阅，查实际成绩用 get_homework_score。"""
+def get_homework(work_id: str = "", detail_url: str = "", start: int = 1, limit: int | None = None,
+                 course_id: str = "", class_id: str = "", cpi: str = "") -> dict:
+    """按网页顺序读作业。传 get_inbox_notices 的作业 homework_id 或 get_homeworks 的 work_id。
+    detail_url 支持作业详情页或明确为 work 的 intoexamorwork 通知。也可直接传 work_id、course_id、class_id。
+    start 从 1 开始，limit 默认全部。number 是题号，stem 和 choices 标出图片位置，image_map 对应图像块。
+    用 get_question_images(cursor=next) 续图至 complete，再按 next_start 继续取题。按 id 用 save_homework 暂存整份答案。"""
+    if start < 1 or (limit is not None and limit < 1):
+        raise ChaoxingError("start 和 limit 必须为正整数")
     client = get_client()
     client.ensure_login()
-    return work.list_homeworks(client, course_id, class_id, cpi)
+    result = work.fetch_homework(client, work_id, detail_url, with_content=True,
+                                 course_id=course_id, class_id=class_id, cpi=cpi)
+    return question_view.read_questions(client, result, start, limit)
 
 
 @mcp.tool()
 @_guard
-def get_homework(work_id: str, detail_url: str = "") -> dict:
-    """获取一次作业的题目列表（题干/选项/题型）；题目图片会作为图像内容附加。
-    题型代码：{}。拿到题目后在对话中作答，再用 save_homework 暂存，
-    最后在学习通 App/网页中人工核对并提交。""".format(
-        QUESTION_TYPE_NAMES)
+def get_question_images(cursor: str = "", work_id: str = "", question_number: int | None = None,
+                        question_id: str = "") -> dict:
+    """续读作业、章节测验或 extract_questions 文本里的题图。只传 cursor=上批 next，直到 complete=true。
+    按题重读可传已读 work_id（测验用 jobid）及 question_number 或 question_id。image_map 按图像块顺序列出
+    每处引用的题号、图号与位置。unavailable_images 为本批读取失败的图。"""
     client = get_client()
     client.ensure_login()
-    return _with_question_images(client, work.fetch_homework(client, work_id, detail_url))
+    return question_view.read_images(client, cursor, work_id, question_number, question_id)
 
 
 @mcp.tool()
@@ -473,7 +480,7 @@ def diagnose_homework(work_id: str = "", question_number: int = 1, detail_url: s
     return work.diagnose_homework(get_client, work_id, question_number, detail_url)
 
 
-@mcp.tool()
+@_list_tool
 @_guard
 def get_quizzes(course_id: str, class_id: str, cpi: str,
                 max_chapters: int = 5, rescan: bool = False) -> Any:
@@ -491,14 +498,14 @@ def get_quizzes(course_id: str, class_id: str, cpi: str,
 def get_quiz_questions(course_id: str, class_id: str, cpi: str,
                        knowledge_id: str, jobid: str) -> dict:
     """查看一次章节测验的题目（题干/选项/题型，只读）。
-    knowledge_id/jobid 来自 get_quizzes。
+    knowledge_id/jobid 来自 get_quizzes。用 get_question_images(cursor=next) 续读题图。
     重要流程：拿到题目后由你在对话中作答，然后调用 save_homework 暂存。
     章节测验仅暂存，提醒用户在学习通里人工核对并手动提交。"""
     client = get_client()
     client.ensure_login()
     result = work.fetch_quiz_questions(client, course_id, class_id, cpi,
-                                       knowledge_id, jobid)
-    return _with_question_images(client, result)
+                                       knowledge_id, jobid, with_content=True)
+    return question_view.read_questions(client, result)
 
 
 @mcp.tool()
@@ -529,7 +536,7 @@ def export_mistakes(course_id: str, class_id: str, cpi: str, work_id: str,
 
 # ---- 资料 ----
 
-@mcp.tool()
+@_list_tool
 @_guard
 def get_materials(course_id: str, class_id: str, cpi: str,
                   max_chapters: int = 30) -> Any:
@@ -541,7 +548,7 @@ def get_materials(course_id: str, class_id: str, cpi: str,
 
 # ---- 收件箱 ----
 
-@mcp.tool()
+@_list_tool
 @_guard
 def get_inbox_folders() -> list[dict]:
     """收件箱文件夹列表（用户自建文件夹，含每夹通知数/未读数）。"""
@@ -550,18 +557,18 @@ def get_inbox_folders() -> list[dict]:
     return notice.list_folders(client)
 
 
-@mcp.tool()
+@_list_tool
 @_guard
 def get_inbox_notices(folder_name: str = "", keyword: str = "", limit: int = 50,
-                      unread_only: bool = False) -> list[dict]:
-    """拉取收件箱通知并归一化。老师的作业/测验通知会解析为结构化条目：
-    {type: work/exam, title 作业名, course_id, class_id, homework_id,
-    publish_time, url 直达链接, is_read}；普通通知返回 sender + content 正文。
+                      unread_only: bool = False, course_name: str = "", course_id: str = "") -> list[dict]:
+    """拉取收件箱通知并归一化。作业用 type=work 和 homework_id，考试用 type=exam 和 exam_id。
+    类型不明为 unknown。is_read 仅表示已读，普通通知返回 sender 和 content。
     folder_name 传文件夹名（如"大二"，来自 get_inbox_folders），留空查默认收件箱；
-    keyword 按标题搜索。查询收件箱里哪些作业未完成，请用 get_todos(scope="inbox") 核对提交状态。"""
+    keyword 搜标题或课程名，course_name 按课程名片段筛选，course_id 精确筛选。不同通知独立返回。
+    将作业 homework_id 作为 work_id 传给 get_homework。核对任务状态用 get_todos(scope="inbox")。"""
     client = get_client()
     client.ensure_login()
-    return notice.named_notices(client, folder_name, keyword, limit, unread_only)
+    return notice.named_notices(client, folder_name, keyword, limit, unread_only, course_name, course_id)
 
 
 @mcp.tool()

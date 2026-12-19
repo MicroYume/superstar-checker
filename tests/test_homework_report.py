@@ -99,13 +99,13 @@ class HomeworkReportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_wrong_number_and_empty_blank_rejected_before_post(self):
         async with create_connected_server_and_client_session(server.mcp) as mcp:
-            await mcp.call_tool("get_homework", {"work_id": "w", "detail_url": URL})
+            await mcp.call_tool("get_homework", {"work_id": "private-work", "detail_url": URL})
             start = len(self.requests)
             for key, answer, message in (("private-q", ["甲"], "第 1 题有 2 个空"),
                                          ("legacy", ["甲"], "第 2 题有 2 个空"),
                                          ("private-q", ["甲", "  "], "第 2 空为空")):
                 reply = await mcp.call_tool("save_homework", {
-                    "work_id": "w", "answers": {**ANSWERS, key: answer}})
+                    "work_id": "private-work", "answers": {**ANSWERS, key: answer}})
                 self.assertIn(message, json.loads(reply.content[0].text)["error"])
             self.assertEqual(len(self.requests), start)
 

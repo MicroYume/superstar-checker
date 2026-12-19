@@ -26,6 +26,7 @@ def _access_info(parsed):
 _WORK_CACHE: dict[str, dict] = {}
 # work_id -> 详情页 URL（来自列表）
 _LIST_CACHE: dict[str, str] = {}
+_NOTICE_CLASSES: dict[str, set[tuple[str, str]]] = {}
 _LIST_ROWS: dict[tuple[str, str, str, str], dict] = {}
 _WORK_TITLES: dict[str, str] = {}  # 按详情链接区分同编号的班级作业。
 # (course_id, class_id) -> 已扫描的章节测验列表（增量缓存）
@@ -37,12 +38,15 @@ def clear_caches() -> None:
     """清除与当前登录账号绑定的作业、通知和测验缓存。"""
     _WORK_CACHE.clear()
     _LIST_CACHE.clear()
+    _NOTICE_CLASSES.clear()
     _LIST_ROWS.clear()
     _WORK_TITLES.clear()
     _QUIZ_CACHE.clear()
     _QUIZ_SCANNED.clear()
     from .todos import clear_scans
+    from .question_view import clear_pages
     clear_scans()
+    clear_pages()
 
 
 def list_courses(client):
@@ -55,13 +59,17 @@ def list_courses(client):
     return parse_courses(body)
 
 
-def get_work_enc(client: ChaoxingClient, course_id, clazz_id, cpi) -> str:
-    """课程中间页 302 链后，从最终页面提取 workEnc。"""
-    resp = client.follow(f"{MOOC1}/visit/stucoursemiddle", params={
+def course_page(client: ChaoxingClient, course_id, clazz_id, cpi):
+    """作业栏和考试栏共用的学生课程页。"""
+    return client.follow(f"{MOOC1}/visit/stucoursemiddle", params={
         "courseid": course_id, "clazzid": clazz_id, "cpi": cpi,
         "ismooc2": "1", "v": "2",
     }, headers={"Referer": "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/interaction"},
         allow_url=is_chaoxing_url, max_bytes=_PAGE_LIMIT)
+
+
+def get_work_enc(client: ChaoxingClient, course_id, clazz_id, cpi) -> str:
+    resp = course_page(client, course_id, clazz_id, cpi)
     match = re.search(r'id="workEnc"[^>]*value="([^"]+)"', resp.text) or \
         re.search(r"value=\"([0-9a-f]{32})\"[^>]*id=\"workEnc\"", resp.text)
     if not match:
@@ -141,20 +149,16 @@ def _page_name(parsed):
 
 
 def fetch_homework(client: ChaoxingClient, work_id: str,
-                   detail_url: str = "", *, with_content: bool = False) -> dict:
-    """抓取题目并缓存作答页表单状态（提交时回填用）。"""
-    url = detail_url or _LIST_CACHE.get(work_id)
-    if not url:
-        raise ChaoxingError(
-            f"没有作业 {work_id} 的详情页地址。请先调用 get_homeworks 或 "
-            f"get_inbox_notices（收件箱通知里已自动登记链接），再重试；"
-            f"或把通知里的作业直达链接作为 detail_url 传入")
-    page_url = url if url.startswith("http") else urljoin(MOOC1, url)
+                   detail_url: str = "", *, with_content: bool = False,
+                   course_id="", class_id="", cpi="") -> dict:
+    """按班级解析作业入口，在校对最终页后缓存完整作答表单。"""
+    from .work_links import check_identity, resolve
+    page_url, identity = resolve(client, work_id, detail_url, course_id=course_id, class_id=class_id, cpi=cpi)
     resp = client.follow(page_url, headers={"Referer": f"{MOOC1}/mooc2/work/list"},
                          allow_url=_allowed_question_url, max_bytes=_PAGE_LIMIT)
     parsed = _read_questions(resp, with_content=with_content)
-    actual_id = work_id or _work_id_from_url(str(resp.url)) or _work_id_from_url(page_url)
-    _remember_page(actual_id, parsed, resp, source_url=page_url)
+    actual_id, course, clazz = check_identity(identity, str(resp.url), hidden=parsed["hidden"])
+    _remember_page(actual_id, parsed, resp, source_url=page_url, course_key=(course, clazz))
     result = {"work_id": actual_id, **_access_info(parsed), "questions": parsed["questions"]}
     if with_content:
         result["name"] = _assignment_name(parsed, page_url, str(resp.url), actual_id)
@@ -205,7 +209,10 @@ def diagnose_homework(client_factory, work_id: str, question_number: int = 1, de
         client = client_factory()
         client.ensure_login()
         state = _WORK_CACHE.get(work_id, {})
-        url = detail_url or state.get("page_url") or _LIST_CACHE.get(work_id)
+        from .work_links import resolve
+        url = state.get("page_url")
+        if detail_url or (not url and (work_id in _LIST_CACHE or work_id in _NOTICE_CLASSES)):
+            url, _ = resolve(client, work_id, detail_url)
         candidates = [state] if work_id else list(_WORK_CACHE.values())
         return question_report(client, urljoin(MOOC1, url) if url else "", question_number, candidates)
     except SessionExpired:
@@ -477,19 +484,23 @@ def get_homework_score(client: ChaoxingClient, course_id, clazz_id, cpi,
     hidden = state.get("hidden", {})
     same_course = all(not hidden.get(k) or str(hidden[k]) == v
                       for k, v in zip(("courseId", "classId", "cpi"), key))
+    if any(value and value != expected for value, expected in zip(state.get("course_key", ()), key)):
+        same_course = False
     # 旧的按作业号缓存也存放通知链接。同号作业已知属于别的班时不能回退到该链接。
     other_class = any(k[-1] == key[-1] and k != key for k in _LIST_ROWS)
-    if other_class and (not row or state.get("source_url") != row["detail_url"]):
+    if other_class and (not row or state.get("source_url") != urljoin(MOOC1, row["detail_url"])):
         same_course = False
     cached_id = (hidden.get("workAnswerId") or hidden.get("answerId")) if same_course else None
     if not work_answer_id:
         work_answer_id = cached_id or row.get("answer_id")
     if not work_answer_id:
-        url = row.get("detail_url") or (None if other_class else _LIST_CACHE.get(work_id))
-        if url:
+        from .work_links import check_identity, resolve
+        if row or key[:2] in _NOTICE_CLASSES.get(key[-1], set()):
+            url, identity = resolve(client, work_id, course_id=course_id, class_id=clazz_id, cpi=cpi)
             resp = client.follow(urljoin(MOOC1, url), headers={"Referer": f"{MOOC1}/mooc2/work/list"},
                                  allow_url=_allowed_question_url, max_bytes=_PAGE_LIMIT)
             _, fields = work_form(BeautifulSoup(resp.text, "html.parser"))
+            check_identity(identity, str(resp.url), hidden=fields)
             work_answer_id = fields.get("workAnswerId") or fields.get("answerId")
     if not work_answer_id:
         return {"error": "缺少作答编号，请从作业列表获取 answer_id，或先读取这份作业。"}

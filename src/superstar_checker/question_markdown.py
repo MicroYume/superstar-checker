@@ -13,6 +13,7 @@ from PIL import Image
 
 from .export_files import export_path, find_export
 from .question_content import labeled_choices
+from .question_export import preview_png
 from .question_tables import table_html
 from .session_store import STORE_DIR
 
@@ -68,6 +69,7 @@ def _compose(parts, path, images, *, in_cell=False):
 
 
 def _preview(data):
+    data = preview_png(data)
     if len(data) <= _PREVIEW_LIMIT:
         return "image/png", data
     # 导出的 PNG 保持原样。仅对 MCP 预览压缩，无法辨认时由模型报告。

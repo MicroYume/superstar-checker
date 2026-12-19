@@ -42,7 +42,7 @@ def parse_courses(clazz_json: dict) -> list[dict]:
             "cpi": content.get("cpi"),
             "isretire": content.get("isretire", 0),
             "end_date": content.get("endDate", ""),
-            "active": content.get("isretire", 0) == 0,
+            "active": str(content.get("isretire", 0)).strip().lower() in ("0", "false"),
         })
     return courses
 
@@ -340,6 +340,11 @@ def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False
         images = []
         seen_images = set()
         for image in block.find_all("img"):
+            if any(node.has_attr("hidden") or node.get("aria-hidden") == "true"
+                   or node.get("contenteditable") in ("", "true", "plaintext-only")
+                   or "mark_answer" in node.get("class", []) or node.name in ("template", "button", "textarea")
+                   for node in (image, *image.parents)):
+                continue
             if review_title is not None and review_title not in image.parents and not any(
                     option in image.parents for option in option_nodes):
                 continue
@@ -348,6 +353,7 @@ def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False
                 seen_images.add(ref["url"])
                 images.append(ref)
         question = {
+            "number": len(questions) + 1,
             "id": outer_data,
             "type": qtype,
             "type_name": "填空" if field_names else

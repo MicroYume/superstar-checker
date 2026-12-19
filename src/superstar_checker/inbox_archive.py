@@ -13,7 +13,7 @@ _SUBMITTED = {"已交", "已提交", "已完成", "待批阅", "待批改", "已
 
 def _find_notice(client, folder, notice_id):
     after, seen = "", set()
-    for _ in range(20):
+    for _ in range(notice.MAX_NOTICE_PAGES):
         rows, after, warning = notice.raw_notice_page(client, folder, after=after)
         for row in rows:
             if str(row.get("idCode") or "") == notice_id:
@@ -23,7 +23,7 @@ def _find_notice(client, folder, notice_id):
         if not after:
             return None
         seen.add(after)
-    raise ChaoxingError("收件箱达到 20 页读取上限，无法确认通知位置")
+    raise ChaoxingError(f"收件箱达到 {notice.MAX_NOTICE_PAGES} 页读取上限，无法确认通知位置")
 
 
 def _folder(client):
@@ -56,6 +56,11 @@ def _assignment(client, raw):
         except ValueError:
             return None
     if not isinstance(attachments, list) or len(attachments) != 1 or notice._as_bool(raw.get("foldFlag")):
+        return None
+    # 移动通知要求原附件明确标为作业，不能仅凭旧链接或标题推断。
+    attachment = attachments[0]
+    web = attachment.get("att_web") if isinstance(attachment, dict) else None
+    if not isinstance(web, dict) or web.get("examOrWork") != "work":
         return None
     (entry,) = notice._notice_entries(raw, expand=True)
     if entry["type"] != "work" or not all(entry.get(k) for k in ("course_id", "class_id", "homework_id")):

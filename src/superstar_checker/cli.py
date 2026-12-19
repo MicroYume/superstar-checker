@@ -13,6 +13,7 @@
   superstar-checker study-status / study-stop
   superstar-checker homeworks <course_id> <class_id> <cpi>
   superstar-checker homework <work_id> <detail_url>
+  superstar-checker homework <work_id> --course-id 12 --class-id 34
   superstar-checker homework-score <course_id> <class_id> <cpi> <work_id>
   superstar-checker export-questions <detail_url> --output html
   superstar-checker materials <course_id> <class_id> <cpi>
@@ -108,11 +109,16 @@ def main() -> None:
         p.add_argument("cpi")
 
     p = sub.add_parser("courses", help="课程列表")
+    add_course_args(sub.add_parser("exams", help="只读查看考试列表、状态和截止时间"))
+    p = sub.add_parser("exam-score", help="查看已交试卷的本次成绩")
+    add_course_args(p)
+    p.add_argument("exam_id")
     p = sub.add_parser("todos", help="汇总跨课程待办")
-    p.add_argument("--scope", choices=("all", "inbox"), default="all",
-                   help="all 汇总在读课程待办，inbox 核对所有文件夹的作业通知")
+    p.add_argument("--scope", choices=("all", "inbox", "full"), default="all",
+                   help="all 查在读课程及所有班级的通知任务，inbox 仅查通知，full 加查所有历史班级的作业和测验")
     p.add_argument("--course-id", default="", help="指定课程，可查询非在读课程，需配合 --class-id")
     p.add_argument("--class-id", default="")
+    p.add_argument("--include-links", action="store_true", help="保留待办中的任务链接")
     p.add_argument("--due-from", default="")
     p.add_argument("--due-to", default="")
     for command, help_text in (("homework-score", "查看本次作业的成绩来源和批阅内容"),
@@ -138,6 +144,7 @@ def main() -> None:
     sub.add_parser("study-stop", help="停止后台刷课（进度保留）")
     p = sub.add_parser("homeworks", help="作业列表")
     add_course_args(p)
+    p.add_argument("--page", type=int, default=1, help="作业栏页码，从 1 开始")
     p = sub.add_parser("video-quizzes", help="分批查询视频互动题，包含已完成章节")
     add_course_args(p)
     p.add_argument("--cursor", type=int, default=0)
@@ -163,7 +170,9 @@ def main() -> None:
     sub.add_parser("inbox-folders", help="收件箱文件夹列表")
     p = sub.add_parser("inbox", help="收件箱通知（作业通知为结构化输出）")
     p.add_argument("--folder", default="", help="文件夹名，如 大二")
-    p.add_argument("--kw", default="", help="标题搜索")
+    p.add_argument("--kw", default="", help="搜标题或课程名")
+    p.add_argument("--course-name", default="", help="按课程名片段筛选通知")
+    p.add_argument("--course-id", default="", help="按课程编号筛选通知")
     p.add_argument("--limit", type=int, default=50)
     p.add_argument("--unread", action="store_true")
     p = sub.add_parser("materials", help="资料直链")
@@ -171,7 +180,10 @@ def main() -> None:
     p.add_argument("--max-chapters", type=int, default=10)
     p = sub.add_parser("homework", help="抓取题目")
     p.add_argument("work_id")
-    p.add_argument("detail_url", nargs="?", default="")
+    p.add_argument("detail_url", nargs="?", default="", help="作业详情或作业通知链接")
+    p.add_argument("--course-id", default="", help="无链接时指定课程和班级")
+    p.add_argument("--class-id", default="")
+    p.add_argument("--cpi", default="")
     p = sub.add_parser("diagnose-homework", help="按题号生成可转发的问题报告")
     p.add_argument("detail_url", help="学习通作业详情链接")
     p.add_argument("--question", type=int, default=1, help="题号，从 1 开始")
@@ -215,11 +227,19 @@ def main() -> None:
         elif args.cmd == "courses":
             from .work import list_courses
             _print(list_courses(client))
+        elif args.cmd in ("exams", "exam-score"):
+            from . import exams
+            client.ensure_login()
+            course = (args.course_id, args.class_id, args.cpi)
+            if args.cmd == "exams":
+                _print(exams.list_exams(client, *course))
+            else:
+                _print(exams.exam_score(client, *course, args.exam_id))
         elif args.cmd == "todos":
             from .todos import list_todos
             client.ensure_login()
             result = list_todos(client, due_from=args.due_from, due_to=args.due_to, scope=args.scope,
-                                course_id=args.course_id, class_id=args.class_id)
+                                course_id=args.course_id, class_id=args.class_id, compact=not args.include_links)
             while result["next"]:
                 result = list_todos(client, cursor=result["next"])
             _print(result)
@@ -304,7 +324,9 @@ def main() -> None:
                     "detail": "已写入停止标志，刷课进程将在当前上报周期后暂停"})
         elif args.cmd == "homeworks":
             from .work import list_homeworks
-            _print(list_homeworks(client, args.course_id, args.class_id, args.cpi))
+            if args.page < 1:
+                parser.error("--page 从 1 开始")
+            _print(list_homeworks(client, args.course_id, args.class_id, args.cpi, page=args.page))
         elif args.cmd in ("video-quizzes", "video-quiz", "video-answer"):
             from . import video_quiz
             course = args.course_id, args.class_id, args.cpi
@@ -327,20 +349,13 @@ def main() -> None:
             from .notice import list_folders
             _print(list_folders(client))
         elif args.cmd == "inbox":
-            from .notice import list_folders, list_notices
-            folder_uuid = ""
-            if args.folder:
-                folders = {f["name"]: f for f in list_folders(client)}
-                if args.folder not in folders:
-                    print(f"没有叫 {args.folder!r} 的文件夹，现有: {list(folders)}",
-                          file=sys.stderr)
-                    sys.exit(1)
-                folder_uuid = folders[args.folder]["uuid"]
-            _print(list_notices(client, folder_uuid=folder_uuid, keyword=args.kw,
-                                limit=args.limit, unread_only=args.unread))
+            from .notice import named_notices
+            _print(named_notices(client, args.folder, args.kw, args.limit, args.unread,
+                                 args.course_name, args.course_id))
         elif args.cmd == "homework":
             from .work import fetch_homework
-            _print(fetch_homework(client, args.work_id, args.detail_url))
+            _print(fetch_homework(client, args.work_id, args.detail_url, course_id=args.course_id,
+                                  class_id=args.class_id, cpi=args.cpi))
         elif args.cmd == "materials":
             from .materials import list_materials
             _print(list_materials(client, args.course_id, args.class_id, args.cpi,

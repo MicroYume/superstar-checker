@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-echo ====== Chaoxing QR login (no password typed, nothing goes through AI) ======
+echo ====== Chaoxing QR login (browser) ======
 echo A QR page opens in your browser. Scan it with the Xuexi Tong app,
 echo then tap Confirm on the phone.
 echo Each code lives about 150s; a fresh one loads automatically (up to 4 codes).
