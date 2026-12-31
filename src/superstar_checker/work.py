@@ -13,7 +13,7 @@ from bs4 import BeautifulSoup
 
 from .client import CaptchaRequired, ChaoxingClient, ChaoxingError, SessionExpired
 from .decode import parse_courses, parse_work_list, parse_work_page, parse_work_score, work_form
-from .draft_check import verify_draft
+from .draft_check import draft_fingerprint, verify_draft
 
 MOOC1 = "https://mooc1.chaoxing.com"
 _PAGE_LIMIT = 6 * 1024 * 1024
@@ -196,6 +196,7 @@ def _remember_page(key, parsed, response, **extra):
         "questions": parsed["questions"],
         "answer_fields": parsed["answer_fields"],
         "answer_media": parsed.get("answer_media", {}),
+        "draft_fingerprint": parsed.get("draft_fingerprint"),
         "page_url": page_url,
         "title": parsed.get("assignment_title", ""),
         "history": history,
@@ -301,7 +302,7 @@ def _save(client, work_id, answers, attachments, confirm_upload):
         raise ChaoxingError(_READ_ONLY_HINT)
     if state.get("refresh_required"):
         raise ChaoxingError("上次附件或暂存结果尚未核实，请先重新读题并核对学习通草稿，勿直接重发。")
-    if (attachments is not None or confirm_upload) and (not isinstance(attachments, dict) or not attachments):
+    if attachments is not None and (not isinstance(attachments, dict) or not attachments):
         raise ChaoxingError("attachments 请按题目 ID 提供非空文件列表。仅暂存文字时省略附件参数。")
     data = {}
     qtypes = {q["id"]: q["type"] for q in state["questions"]}
@@ -340,7 +341,10 @@ def _save(client, work_id, answers, attachments, confirm_upload):
         data[f"answertype{qid}"] = qtype
         if not raw.strip() and qid not in (attachments or {}) and not state.get("answer_media", {}).get(qid):
             raise ChaoxingError(f"题目 {qid} 有空白答案")
-        data[f"answer{qid}"] = _format_answer(qtype, raw)
+        formatted = _format_answer(qtype, raw)
+        if question.get("rich_answer"):
+            formatted = formatted.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "</p><p>")
+        data[f"answer{qid}"] = formatted
         sent_counts[qid] = 1
     data["answerwqbid"] = ",".join(q["id"] for q in state["questions"]) + ","
     data["pyFlag"] = "1"  # 永远仅暂存；自动提交已在服务端禁用
@@ -349,9 +353,13 @@ def _save(client, work_id, answers, attachments, confirm_upload):
     post_url = action if action.startswith("http") else urljoin(state["page_url"], action)
     if not is_chaoxing_url(post_url):
         raise ChaoxingError("作业表单的保存地址不属于学习通")
-    if attachments or state.get("answer_media") or any(q.get("attachment_types") for q in state["questions"]):
+    from .answer_formula import FormulaPlan
+    formulas = FormulaPlan(state["questions"], answers)
+    if confirm_upload and not (attachments or formulas):
+        raise ChaoxingError("仅暂存文字时请省略 confirm_upload。")
+    if formulas or attachments or state.get("answer_media") or any(q.get("attachment_types") for q in state["questions"]):
         from .answer_upload import save_with_media
-        return save_with_media(client, work_id, state, data, sent_counts, attachments or {}, confirm_upload)
+        return save_with_media(client, work_id, state, data, sent_counts, attachments or {}, confirm_upload, formulas)
     return _post_draft(client, state, post_url, {**state["hidden"], **data}, sent_counts)
 
 
@@ -409,6 +417,8 @@ def _post_draft(client, state, post_url, data, sent_counts, *, media=None, uid=N
     for row in check["items"]:
         attempt["items"].setdefault(row["id"], []).append((row.get("blank"), row["status"]))
     result["status"] = check["status"] == "matched"
+    if result["status"] and uid is not None:
+        state["draft_fingerprint"] = draft_fingerprint(page_html, state["questions"], state["answer_fields"])
     return result
 
 
@@ -447,8 +457,13 @@ def quiz_chapters(client, course_id, clazz_id, cpi):
     from .study import fetch_chapters
     chapters = fetch_chapters(client, course_id, clazz_id, cpi)
     keywords = ("测验", "测试", "练习", "作业", "quiz", "test")
-    return sorted((ch for ch in chapters if ch["job_count"] > 0),
-                  key=lambda ch: not any(k in ch["title"].lower() for k in keywords))
+
+    def named_quiz(ch):
+        return any(k in ch["title"].lower() for k in keywords)
+
+    # 有些章节作业不计入任务点，尤其是已交、待批阅的作业。
+    return sorted((ch for ch in chapters if ch["job_count"] > 0 or named_quiz(ch)),
+                  key=lambda ch: not named_quiz(ch))
 
 
 def _quiz_params(course_id, clazz_id, cpi, knowledge_id, att, defaults):

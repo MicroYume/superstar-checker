@@ -33,7 +33,8 @@ def _describe(questions, compact=False):
                 item["blanks"] = q["blank_count"]
         else:
             item.update({k: q[k] for k in ("type", "title", "options", "blank_count", "declared_blanks",
-                                            "attachment_types", "attachment_count", "attachment_warning") if k in q})
+                                            "attachment_types", "attachment_count", "attachment_warning",
+                                            "answer_formats", "formula_count") if k in q})
             item.update(choices=[], images=[])
         choices = list(labeled_choices(q))
         normalized = q if compact else {**q, "choices": [body for _, body, _ in choices]}
@@ -132,6 +133,18 @@ def read_questions(client, source, start=1, limit=None, *, compact=False):
         summary.update({k: v for k, v in source.items() if k != "questions"})
     summary["questions"], catalog = _describe(selected, compact)
     return _batch(client, catalog, summary, compact=compact)
+
+
+def draft_result(result):
+    """公式预览直接以 MCP 图片块呈现，结构化结果只保留题号和图序。"""
+    images = result.pop("formula_previews", None)
+    if not images:
+        return result
+    content = [TextContent(type="text", text=json.dumps(result, ensure_ascii=False))]
+    for index, image in enumerate(images, 1):
+        content.append(TextContent(type="text", text=f"公式图 {index}"))
+        content.append(ImageContent(type="image", mimeType="image/png", data=image))
+    return CallToolResult(content=content, structuredContent=result)
 
 
 def read_images(client, cursor="", work_id="", question_number=None, question_id=""):

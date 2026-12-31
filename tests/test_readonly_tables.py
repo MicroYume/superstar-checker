@@ -109,6 +109,23 @@ class ReadonlyTableTests(unittest.TestCase):
                                    QUESTION.replace('</ul>', '</ul>' + control) + '</form>')
             self.assertFalse(page["action"])
 
+    def test_pending_review_with_only_question_type_markers_is_readonly(self):
+        marker = '<input type="hidden" name="answertypeq1" value="0">'
+        html = '<form>待批阅' + QUESTION.replace('</ul>', '</ul>我的答案：A' + marker) + '</form>'
+        self.assertFalse(parse_work_page(html)["action"])
+        review = html.replace('<form>', '<form action="addStudentWorkNewWeb"><input type="hidden" name="answerId" value="r">')
+        self.assertFalse(parse_work_page(review)["action"])
+        # 旧版单选题可用隐藏答案字段记录选项。
+        answer = '<input type="hidden" name="answerq1" value="A">'
+        self.assertTrue(parse_work_page(html.replace('待批阅', '').replace(marker, marker + answer))["action"])
+
+    def test_scan_includes_named_homework_without_task_count(self):
+        chapters = [{"title": title, "job_count": count} for title, count in
+                    [("课件", 1), ("1.2 作业", 0), ("简介", 0), ("章末测验", 1)]]
+        with patch.object(study, "fetch_chapters", return_value=chapters):
+            found = work.quiz_chapters(self.client, "course", "class", "cpi")
+        self.assertEqual([ch["title"] for ch in found], ["1.2 作业", "章末测验", "课件"])
+
     def test_direct_url_without_work_id_revokes_known_draft(self):
         url = URL.split("?")[0] + "?answerId=a"
         self.editable = True

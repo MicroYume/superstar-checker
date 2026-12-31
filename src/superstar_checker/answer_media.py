@@ -49,12 +49,57 @@ def editor_tools(soup, action, hidden):
     if len(disabled) != 1 or re.search(r'''\bforbid(?:Upload|InputText)\s*=\s*["']?(?:true|1)\b''',
                                        "\n".join(scripts)):
         return []
-    blocked = {name.strip() for name in disabled[0].split(",")}
+    blocked = {name.strip().lower() for name in disabled[0].split(",")}
     toolbars = re.findall(r"\bUEDITOR_CONFIG\.toolbars\s*=\s*\[\[(.*?)\]\]", script, re.S)
     if re.search(r"\bUEDITOR_CONFIG\.toolbars\s*=", script) and not toolbars:
         return []
-    return [kind for button, kind in (("insertimage", "image"), ("attachment_new", "file"))
-            if button not in blocked and all(button in re.findall(r'''["'](\w+)["']''', bar) for bar in toolbars)]
+    bars = [set(re.findall(r'''["'](\w+)["']''', bar)) for bar in toolbars]
+    tools = [kind for button, kind in (("insertimage", "image"), ("attachment_new", "file"))
+             if button not in blocked and all(button in bar for bar in bars)]
+    # 学生页会把旧 mathml 按钮替换为 latex；仅有 π / edrawmath 不足以启用 TeX。
+    modes = re.findall(r'\bUEDITOR_CONFIG\.latexMode\s*=\s*(\w+)', script)
+    replaced = modes == ["1"] and re.search(
+        r'''\.splice\(\s*\$\.inArray\(\s*["']mathml["']\s*,\s*\w+\s*\)'''
+        r'''\s*,\s*1\s*,\s*["']latex["']\s*\)''', script)
+    upload_types = re.findall(r'''(?:\buploadType|window\[["']uploadType["']\])\s*=\s*["'](\w+)["']''',
+                              "\n".join(scripts))
+    if (not blocked.intersection({"latex", "mathml"}) and set(upload_types) == {"work"}
+            and (not modes or modes == ["1"]) and bars
+            and all("latex" in bar or (replaced and "mathml" in bar) for bar in bars)):
+        tools.append("latex")
+    return tools
+
+
+LATEX_CLASS = "ans-latex-moudle"  # 学习通原字段拼写
+
+
+def formula_source(node):
+    """还原编辑器的 escape(JSON)；只读字符串，不执行页面脚本。"""
+    classes = node.get("class", [])
+    raw = node.get("data", "")
+    if (not raw or len(raw) > 16384 or not {LATEX_CLASS, "ans-formula-moudle"}.intersection(classes)
+            or re.search(r"%(?!u[\da-fA-F]{4}|[\da-fA-F]{2})", raw)):
+        return None
+    try:
+        # JS escape 先按 UTF-16 码元编码；只反转一层，%25u... 是字面值。
+        decoded = re.sub(r"%u([\da-fA-F]{4})|%([\da-fA-F]{2})",
+                         lambda m: chr(int(m[1] or m[2], 16)), raw)
+        value = json.loads(decoded.encode("utf-16-le", "surrogatepass").decode("utf-16-le"))
+        if "ans-formula-moudle" in classes and isinstance(value, dict):
+            value = value.get("formula")
+        if isinstance(value, str) and value.strip() and len(value) <= 4096:
+            value.encode("utf-8")
+            return value
+    except (ValueError, RecursionError):
+        pass
+    return None
+
+
+def formula_object(src):
+    match = _IMAGE.fullmatch(src) if isinstance(src, str) else None
+    if match and match[3] == "png":
+        return match[1] or match[2]
+    return None
 
 
 def size_label(size):
@@ -101,8 +146,7 @@ def _read_media(node):
     src = node.get("src", "")
     if node.name == "img":
         match = _IMAGE.fullmatch(src)
-        if (match and node.get("data-original", src) == src
-                and not node.has_attr("srcset") and not node.has_attr("data-latex")):
+        if match and node.get("data-original", src) == src and not node.has_attr("srcset"):
             return AnswerMedia(match[1] or match[2], match[3], image_src=src)
         return None
     item = AnswerMedia(*(node.get(k, "") for k in ("objectid", "filetype", "filename", "filesize")))
@@ -125,15 +169,30 @@ def _read_media(node):
     return None
 
 
-def split_media(value):
+def split_media(value, *, keep_formulas=False):
     """返回正文和按原顺序排列的附件。None 表示有无法安全识别的富文本。"""
     if value is None:
         return None, None
     fragment = BeautifulSoup(value, "html.parser")
     media = []
     for node in fragment.find_all(["img", "iframe", "math", "svg", "object", "script", "audio", "video", "embed"]):
+        if node.has_attr("hidden") or node.find_parent(["template", "noscript"]):
+            return None, None
+        if node.name == "img" and (node.has_attr("data-tex") or node.has_attr("data-latex")):
+            return None, None
+        if node.name == "img" and (node.has_attr("data") or any(
+                token in node.get("class", []) for token in (LATEX_CLASS, "ans-formula-moudle", "ans-edrawmath-moudle"))):
+            src = node.get("src", "")
+            if (not keep_formulas or LATEX_CLASS not in node.get("class", []) or not formula_source(node)
+                    or not formula_object(src) or node.has_attr("srcset")
+                    or any(node.get(key, src) != src for key in ("_src", "data-original", "data-src"))
+                    or any(n.has_attr("hidden") or n.get("aria-hidden") == "true" or re.search(
+                        r"(?:display\s*:\s*none|visibility\s*:\s*hidden)", n.get("style", ""), re.I)
+                           for n in (node, *node.parents))):
+                return None, None
+            continue
         item = _read_media(node)
-        if not item or node.has_attr("hidden") or node.find_parent(["template", "noscript"]):
+        if not item:
             return None, None
         media.append(item)
         node.extract()

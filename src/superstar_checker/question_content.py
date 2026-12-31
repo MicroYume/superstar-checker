@@ -7,6 +7,7 @@ from urllib.parse import urljoin
 
 from bs4 import Comment, NavigableString, Tag
 
+from .answer_media import formula_source
 from .question_tables import read_table, table_text
 
 _LETTER = re.compile(r"^\s*([A-Za-zＡ-Ｚａ-ｚ])(?:[.．、:：)）]\s*|\s+|$)")
@@ -60,7 +61,7 @@ def source_evidence(root, base_url, clean, *, excluded=(), option=False):
             return
         if node.name == "img":
             ref = image_reference(node, base_url, clean) or {"url": "", "alt": ""}
-            if formula := node.get("data-latex") or node.get("data-tex"):
+            if formula := node.get("data-latex") or node.get("data-tex") or formula_source(node):
                 chunks.append(f"[公式 {str(formula).strip()}]")
             urls.append(ref["url"])
             chunks.append(f"[原图 {len(urls)} {ref['alt']}]")
@@ -209,6 +210,7 @@ def read_parts(root: Tag, base_url: str, clean, *, skip_options: bool = False,
                 return
         if node.name == "img":
             flush()
+            math = math or formula_source(node)
             if math:
                 parts.append(f"[公式 {str(math).strip()}]")
             image = image_reference(node, base_url, clean)

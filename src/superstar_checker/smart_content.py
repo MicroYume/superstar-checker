@@ -7,34 +7,12 @@ from html import escape
 from bs4 import BeautifulSoup
 
 from .client import ChaoxingError
+from .formula_render import formula_png
 from .question_document import MIB, MAX_SIZE, image_key, pixels
 
 TOKEN = re.compile(r'\[\[(img|sup|sub):([^\[\]\n]{1,100})\]\]|\$\$([^$\n]{1,500})\$\$')
 PIC = re.compile(r'\[\[pic:([a-f0-9]{64})\]\]')
 ORIGIN = r'https://p\.ananas\.chaoxing\.com/star\d{1,2}/(?:origin/[a-f0-9]{32}|[a-f0-9]{32}/origin)\.(?:png|jpg|jpeg)'
-
-
-def _formula(expr):
-    # MathText 独立解析，禁止调用外部 TeX；先限定版面，再分配位图。
-    from matplotlib import rc_context
-    from matplotlib.mathtext import MathTextParser, math_to_image
-    from matplotlib.font_manager import FontProperties
-    import warnings
-    try:
-        if not expr.isascii() or expr.count('{') > 40 or re.search(r'\\(?:hspace|kern|rule|include|input)', expr):
-            raise ValueError
-        text = '$' + expr + '$'
-        font = FontProperties(size=15)
-        with rc_context({'text.usetex': False}), warnings.catch_warnings():
-            warnings.simplefilter('error', UserWarning)
-            box = MathTextParser('path').parse(text, dpi=150, prop=font)
-            if not (0 < box.width <= 2400 and 0 < box.height <= 800):
-                raise ValueError
-            buf = io.BytesIO()
-            math_to_image(text, buf, prop=font, dpi=150, format='png')
-            return buf.getvalue()
-    except Exception:
-        raise ChaoxingError('公式无法完整渲染，请简化 $$...$$ 中的 LaTeX 或换成内嵌 PNG。') from None
 
 
 def normal(value):
@@ -120,7 +98,7 @@ class Batch:
                 return m[0]
             if formula:
                 if formula not in self.formulas:
-                    self.formulas[formula] = _formula(formula)
+                    self.formulas[formula] = formula_png(formula)
                 raw = self.formulas[formula]
                 self.formula_count += 1
             else:

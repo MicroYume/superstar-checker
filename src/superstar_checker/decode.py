@@ -12,7 +12,7 @@ from bs4 import BeautifulSoup
 
 from . import secret_font
 from .answer_media import editor_tools, split_media
-from .draft_check import read_field
+from .draft_check import draft_fingerprint, read_field
 from .question_content import image_reference, read_parts, readable_text, source_evidence
 from .question_tables import QuestionSoup
 
@@ -243,6 +243,11 @@ def work_form(soup):
         markers = form.select('input#answerwqbid, input[name="answerwqbid"], input[name^="answertype"]')
         if not inputs and markers and not any(_enabled_answer(c) for c in markers):
             continue
+        # 待批阅页可能只剩 answertype；旧版单选仍会有整卷或逐题的隐藏答案字段。
+        if not inputs and markers and not form.select_one('input#answerwqbid, input[name="answerwqbid"]'):
+            if not any(block.get("data") and block.find("input", attrs={"name": "answer" + block["data"]})
+                       for block in owned):
+                continue
         if known or (owned and (inputs or markers)):
             candidates.append((bool(known), form))
     if not candidates:
@@ -281,13 +286,18 @@ def _inspect_answer(block, question, fields, action, tools, media):
         question["rich_answer"] = True
         if question["type"] == "4":
             question["type_name"] = "简答"
-        if tools:
-            question["attachment_types"] = tools
+        files = [t for t in tools if t in ("image", "file")]
+        if files:
+            question["attachment_types"] = files
+        if "latex" in tools:
+            question["answer_formats"] = ["text", "latex"]
     for field in fields or [name]:
         value = read_field(block, field)
         if value is None and not (single or block.find(["textarea", "input"], attrs={"name": field})):
             continue
-        _, items = split_media(value)
+        fragment, items = split_media(value, keep_formulas=bool(question.get("answer_formats")))
+        if fragment and (count := len(fragment.find_all("img"))):
+            question["formula_count"] = count
         if items == ():
             continue
         if items and single and question.get("rich_answer"):
@@ -295,6 +305,7 @@ def _inspect_answer(block, question, fields, action, tools, media):
             question["attachment_count"] = len(items)
         else:
             media[qid] = None
+            question.pop("answer_formats", None)
             question["attachment_warning"] = "答案含无法保留的媒体或编辑器不明确，请在学习通处理。"
         question.pop("attachment_types", None)
 
@@ -425,7 +436,8 @@ def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False
     return {"action": action, "hidden": hidden, "questions": questions,
             "name": _clean(page_title.get_text(" ", strip=True)) if page_title else "",
             "assignment_title": _clean(heading.get_text(" ", strip=True)) if heading else "",
-            "answer_fields": answer_fields, "answer_media": answer_media}
+            "answer_fields": answer_fields, "answer_media": answer_media,
+            "draft_fingerprint": draft_fingerprint(soup, questions, answer_fields) if action else None}
 
 
 def parse_work_score(html: str) -> dict:

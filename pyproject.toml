@@ -1,7 +1,7 @@
 [project]
 name = "superstar-checker"
-version = "1.3.0"
-description = "超星学习通 MCP server — 纯 HTTP 实现的课程/章节/刷课/作业/资料工具"
+version = "1.3.1"
+description = "超星学习通 MCP 服务：学生查待办、整理错题与作答，教师导题、备作业与组卷"
 requires-python = ">=3.10"
 dependencies = [
     "mcp[cli]>=1.23.0,<2",

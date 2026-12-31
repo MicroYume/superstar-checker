@@ -1,10 +1,12 @@
 """从重新打开的作答页核对草稿。只采信题目下可以读取值的答案控件。"""
 
+import json
 import re
+from hashlib import sha256
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
 
-from .answer_media import split_media
+from .answer_media import formula_object, formula_source, split_media
 
 
 def _plain(value):
@@ -71,6 +73,19 @@ def _question_blocks(html):
     return blocks
 
 
+def draft_fingerprint(html, questions, answer_fields):
+    """预览和上传之间若有其他端改动，整份暂存前停止。不缓存答案原文。"""
+    blocks = _question_blocks(html)
+    digest = sha256()
+    for q in questions:
+        qid = q["id"]
+        block = blocks.get(qid)
+        for name in answer_fields.get(qid) or ["answer" + qid]:
+            value = read_field(block, name) if block is not None else None
+            digest.update(json.dumps([qid, name, value]).encode())
+    return digest.digest()
+
+
 def _merged_values(value, count):
     if value is None:
         return [None] * count
@@ -92,16 +107,48 @@ def current_editor_states(html, qid, fields, declared):
         yield "无法读取" if text is None else ("已有内容" if text else "为空")
 
 
+def _rich_body(fragment):
+    """附件已剥离；核对 TeX 源码、图像对象以及在各段文字中的位置。"""
+    if fragment is None:
+        return None, None
+    formulas = []
+    if fragment.find("img"):
+        for node in fragment.find_all(["p", "div", "br"]):
+            node.insert_after("\n")
+        before = []
+        for node in fragment.descendants:
+            if type(node) is NavigableString:
+                before.append(str(node))
+            elif node.name == "img":
+                prefix = "".join(before).replace("\u200b", "")
+                # 允许编辑器规范化空格和段落标签，保留行内/换行关系。
+                position = re.sub(r"\s+", lambda m: "\n" if "\n" in m[0] else " ", prefix)
+                formulas.append((position.strip(" "), formula_source(node), formula_object(node["src"])))
+                before = []
+        for node in fragment.find_all("img"):
+            node.extract()
+    return _plain(fragment), formulas
+
+
 def _verify_media(expected, observed, media):
-    body, _ = split_media(expected)
-    actual, items = split_media(observed)
-    text = _compare(_plain(body) if body is not None else None,
-                    _plain(actual) if actual is not None else None, "")
+    body, _ = split_media(expected, keep_formulas=True)
+    actual, items = split_media(observed, keep_formulas=True)
+    want_text, want = _rich_body(body)
+    got_text, got = _rich_body(actual)
+    text = _compare(want_text, got_text, "")
     files = _compare(media, items, "")
-    status = next(s for s in ("different", "empty", "unverifiable", "matched") if s in (text, files))
-    return {"status": status, "text_status": text,
-            "attachments": {"status": files, "expected": len(media),
-                            "observed": len(items) if items is not None else None}}
+    row = {"text_status": text}
+    statuses = [text, files]
+    if media or items:
+        row["attachments"] = {"status": files, "expected": len(media),
+                              "observed": len(items) if items is not None else None}
+    if want or got:
+        formulas = _compare(want, got, "")
+        statuses.append(formulas)
+        row["formulas"] = {"status": formulas, "expected": len(want or []),
+                           "observed": len(got) if got is not None else None}
+    row["status"] = next(s for s in ("different", "empty", "unverifiable", "matched") if s in statuses)
+    return row
 
 
 def verify_draft(html, questions, answer_fields, payload, media=None):

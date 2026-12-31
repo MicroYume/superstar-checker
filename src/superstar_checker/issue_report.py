@@ -82,6 +82,8 @@ def question_report(client, url, number, candidates):
     if label.startswith("未知("):
         label = "未知题型"
     lines = [f"第 {number} 题（{label}）。"]
+    if "latex" in question.get("answer_formats", []):
+        lines.append(f"作答编辑器支持 TeX，当前答案有 {question.get('formula_count', 0)} 处行内公式。")
     if question.get("attachment_count"):
         lines.append(f"当前答案中有 {question['attachment_count']} 个图片或附件。")
     if question.get("attachment_warning"):

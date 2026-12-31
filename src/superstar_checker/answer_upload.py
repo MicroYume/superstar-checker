@@ -12,6 +12,7 @@ from zipfile import BadZipFile, ZipFile
 from PIL import Image
 
 from . import work
+from .answer_formula import upload_formula
 from .answer_media import DOCUMENTS, IMAGES, OBJECT_ID, AnswerMedia, size_label, valid_filename
 from .client import ChaoxingError
 
@@ -171,7 +172,7 @@ def _destination(state, uid):
             or not re.fullmatch(r"(?:mooc1(?:-\d+)?|mooc2-ans)\.chaoxing\.com", parsed.netloc)
             or not re.fullmatch(r"addStudentWorkNew(?:Web)?", parsed.path.rsplit("/", 1)[-1])
             or any(k.lower() == "pyflag" for k in query)):
-        raise ChaoxingError("附件只允许写入同站的学习通作业暂存表单。")
+        raise ChaoxingError("公式和附件只允许写入同站的学习通作业暂存表单。")
     identity = {k.lower(): hidden.get(k) for k in ("courseId", "classId", "workId", "workAnswerId", "answerId",
                                                    "userId", "jobid", "knowledgeid", "cpi")}
     for name, values in query.items():
@@ -183,7 +184,8 @@ def _destination(state, uid):
 
 
 def _layout(state):
-    return [(q["id"], q["type"], q.get("declared_blanks"), q.get("attachment_types"), q.get("rich_answer"))
+    return [(q["id"], q["type"], q.get("declared_blanks"), q.get("attachment_types"), q.get("rich_answer"),
+             q.get("answer_formats"), q.get("formula_count"))
             for q in state["questions"]]
 
 
@@ -194,39 +196,54 @@ def _refresh(client, state, uid):
                              headers={"Cache-Control": "no-cache"}, timeout=30, max_bytes=work._PAGE_LIMIT)
         fresh = work._read_questions(page)
     except ChaoxingError:
-        raise ChaoxingError("上传前无法核对作答页，请重新读题。尚未上传或暂存。") from None
+        raise ChaoxingError("无法核对作答页，请重新读题。") from None
     if (not fresh["action"] or not work.same_draft(state, fresh["hidden"], str(page.url))
             or fresh["answer_fields"] != state["answer_fields"] or _layout(fresh) != _layout(state)
+            or fresh["draft_fingerprint"] != state.get("draft_fingerprint")
             or fresh["answer_media"] != state.get("answer_media", {})):
-        raise ChaoxingError("作答记录、编辑器或原附件有变化，请重新读题。尚未上传或暂存。")
+        raise ChaoxingError("作答记录、编辑器、原答案或附件有变化，请重新读题。")
     target = _destination({**fresh, "page_url": str(page.url)}, uid)
     if urlsplit(target).path != urlsplit(_destination(state, uid)).path:
         raise ChaoxingError("暂存表单已变化，请重新读题。")
     return target, fresh["hidden"], fresh["answer_media"]
 
 
-def save_with_media(client, key, state, answers, counts, attachments, confirm_upload):
+def save_with_media(client, key, state, answers, counts, attachments, confirm_upload, formulas):
     planned = _plan(state, attachments)
     uid = str(client.uid)
     _destination(state, uid)
     # 预览后只能上传同题、同名、同内容的文件；缓存摘要，不缓存本机路径和文件内容。
     manifest = {qid: [(item.name, item.digest) for item in files] for qid, files in planned.items()}
-    if planned and confirm_upload is not True:
+    manifest = (manifest, formulas.manifest(answers) if formulas else None)
+    if (planned or formulas) and confirm_upload is not True:
         state["upload_preview"] = manifest
         return {"status": False, "stage": "preview", "uploaded_count": 0, "draft_attempted": False,
+                **(formulas.preview(state["questions"]) if formulas else {}),
                 "files": [{"id": q["id"], "question": q["number"], "name": item.name, "type": item.kind,
                            "bytes": len(item.body)} for q in state["questions"] for item in planned.get(q["id"], [])],
                 "message": "仅本机检查，未上传或暂存。仅经用户授权后传 confirm_upload=true。"}
-    if planned and state.get("upload_preview", manifest) != manifest:
-        raise ChaoxingError("附件内容、名称、顺序或题号与预览不符，请重新预览。未上传或暂存。")
+    if formulas and "upload_preview" not in state:
+        raise ChaoxingError("公式须先用 confirm_upload=false 预览，确认后再上传并暂存。")
+    if (planned or formulas) and state.get("upload_preview", manifest) != manifest:
+        raise ChaoxingError("答案、公式或附件与预览不符，请重新预览。未上传或暂存。")
     target, hidden, media = _refresh(client, state, uid)
     uploaded, stage, position = 0, "upload", {}
     if work._WORK_CACHE.get(key) is not state:
         raise ChaoxingError("读题状态有变化，请重新核对。")
     state["refresh_required"] = True
+    urls = {}
     try:
+        for item in formulas.images.values():
+            position = {"question": next(loc["question"] for loc in formulas.locations if loc["image"] == item.index),
+                        "formula_image": item.index}
+            if work._WORK_CACHE.get(key) is not state:
+                raise ChaoxingError("读题状态有变化。")
+            urls[item.index] = upload_formula(client, uid, hidden, state["page_url"], item)
+            uploaded += 1
         for q in state["questions"]:
             qid = q["id"]
+            if qid in formulas.parts:
+                answers["answer" + qid] = formulas.html(qid, urls)
             for index, file in enumerate(planned.get(qid, []), 1):
                 position = {"question": q["number"], "attachment": index}
                 if work._WORK_CACHE.get(key) is not state:
@@ -236,10 +253,16 @@ def save_with_media(client, key, state, answers, counts, attachments, confirm_up
                 media[qid] = (*media.get(qid, ()), item)
             if qid in media:
                 answers["answer" + qid] += "".join(item.html() for item in media[qid])
+        if formulas:
+            # 每张公式都要上传再下载核图。长推导耗时较长，落笔前再检查手机端是否已改动草稿。
+            position = {}
+            target, hidden, _ = _refresh(client, state, uid)
         if work._WORK_CACHE.get(key) is not state:
             raise ChaoxingError("读题状态有变化。")
         stage, position = "draft", {}
-        result = work._post_draft(client, state, target, {**hidden, **answers}, counts, media=media, uid=uid)
+        # 公式是正文的一部分，无普通附件的公式题也需要富文本回读。
+        to_check = {**dict.fromkeys(formulas.parts, ()), **media}
+        result = work._post_draft(client, state, target, {**hidden, **answers}, counts, media=to_check, uid=uid)
     except ChaoxingError as error:
         message = str(error) + "未发起暂存。" if stage == "upload" else "暂存中断，结果未知。"
         return {"status": False, "saved_only": True, "stage": stage, **position, "uploaded_count": uploaded,
@@ -247,10 +270,14 @@ def save_with_media(client, key, state, answers, counts, attachments, confirm_up
                 "verification": {"status": "not_attempted"}, "error": message + "请在学习通核对，勿自动重发。"}
     result.update(uploaded_count=uploaded, draft_attempted=True,
                   stage="draft" if result["verification"]["status"] == "not_attempted" else "verification")
+    if formulas:
+        result.update(formula_count=len(formulas.locations), formula_uploads=len(urls))
     if result["status"]:
         state.pop("upload_preview", None)
         state["answer_media"] = media
         for q in state["questions"]:
+            if q["id"] in formulas.parts:
+                q["formula_count"] = len(formulas.parts[q["id"]]) // 2
             if q["id"] in media:
                 q.pop("attachment_types", None)
                 q["attachment_count"] = len(media[q["id"]])
