@@ -1,0 +1,4 @@
+interface:
+  display_name: "学习通教师端 MCP"
+  short_description: "通过学习通 MCP 智能导入图文题、核对解析、组自测卷并保存作业"
+  default_prompt: "用 $chaoxing-author 通过学习通 MCP 在指定课程智能导入文档并组自测卷。重题先问我，保存后逐题复查图片和解析，检查模拟学生作答入口，不发布。"

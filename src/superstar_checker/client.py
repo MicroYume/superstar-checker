@@ -3,6 +3,7 @@
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -104,10 +105,7 @@ class ChaoxingClient:
         with self._io_lock:
             if expected_uid is not None and str(self._uid) != expected_uid:
                 raise ChaoxingError("账号已切换，请重新读取题目")
-            wait = self._min_interval - (time.monotonic() - self._last_request)
-            if wait > 0:
-                time.sleep(wait)
-            self._last_request = time.monotonic()
+            self._throttle()
             try:
                 if max_bytes is None:
                     return self._client.request(method, url, **kw)
@@ -154,6 +152,23 @@ class ChaoxingClient:
         if resp.status_code == 403:
             raise CaptchaRequired("HTTP 403")
         return resp
+
+    def _throttle(self) -> None:
+        """全局限速；调用方必须已持有 _io_lock。"""
+        wait = self._min_interval - (time.monotonic() - self._last_request)
+        if wait > 0:
+            time.sleep(wait)
+        self._last_request = time.monotonic()
+
+    @contextmanager
+    def stream_get(self, url: str, *, expected_uid: str, **kw):
+        """带限速和会话锁的流式 GET；不自动跟随重定向，由调用方逐跳处理。"""
+        with self._io_lock:
+            if self._uid != expected_uid:
+                raise ChaoxingError("账号已切换，请重新读取课程资料")
+            self._throttle()
+            with self._client.stream("GET", url, follow_redirects=False, **kw) as resp:
+                yield resp
 
     # ---- 属性 ----
 

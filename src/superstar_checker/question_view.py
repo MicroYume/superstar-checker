@@ -32,7 +32,8 @@ def _describe(questions, compact=False):
             if q["blank_count"]:
                 item["blanks"] = q["blank_count"]
         else:
-            item.update({k: q[k] for k in ("type", "title", "options", "blank_count", "declared_blanks") if k in q})
+            item.update({k: q[k] for k in ("type", "title", "options", "blank_count", "declared_blanks",
+                                            "attachment_types", "attachment_count", "attachment_warning") if k in q})
             item.update(choices=[], images=[])
         choices = list(labeled_choices(q))
         normalized = q if compact else {**q, "choices": [body for _, body, _ in choices]}

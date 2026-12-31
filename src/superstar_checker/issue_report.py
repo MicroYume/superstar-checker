@@ -82,7 +82,11 @@ def question_report(client, url, number, candidates):
     if label.startswith("未知("):
         label = "未知题型"
     lines = [f"第 {number} 题（{label}）。"]
-    if editors or question["type"] == "4" or question.get("declared_blanks"):
+    if question.get("attachment_count"):
+        lines.append(f"当前答案中有 {question['attachment_count']} 个图片或附件。")
+    if question.get("attachment_warning"):
+        lines.append(question["attachment_warning"])
+    if editors or (question["type"] == "4" and not question.get("rich_answer")) or question.get("declared_blanks"):
         if question.get("declared_blanks"):
             lines.append(f"页面声明 {question['declared_blanks']} 个空。")
         lines.append(f"识别到 {len(editors)} 个独立填空编辑器。")

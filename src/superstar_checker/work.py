@@ -6,6 +6,7 @@
 
 import re
 from html import escape
+from threading import Lock
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
@@ -24,6 +25,7 @@ def _access_info(parsed):
 
 # MCP server 进程内缓存：work_id -> 作答页状态
 _WORK_CACHE: dict[str, dict] = {}
+_SAVE_LOCK = Lock()
 # work_id -> 详情页 URL（来自列表）
 _LIST_CACHE: dict[str, str] = {}
 _NOTICE_CLASSES: dict[str, set[tuple[str, str]]] = {}
@@ -49,14 +51,22 @@ def clear_caches() -> None:
     clear_pages()
 
 
-def list_courses(client):
+def read_course_response(client) -> dict:
+    """读取 backclazzdata 课程响应。学生（roletype 3）和教师（roletype 1）共用。"""
     resp = client.follow("https://mooc1-api.chaoxing.com/mycourse/backclazzdata",
                          params={"view": "json", "rss": "1"},
                          allow_url=is_chaoxing_url, max_bytes=_PAGE_LIMIT)
-    body = resp.json()
-    if body.get("result") != 1:
+    try:
+        body = resp.json()
+    except ValueError:
+        raise ChaoxingError("课程列表接口未返回 JSON，请重新登录或检查网络")
+    if not isinstance(body, dict) or body.get("result") != 1:
         raise ChaoxingError("课程列表接口未返回成功状态")
-    return parse_courses(body)
+    return body
+
+
+def list_courses(client):
+    return parse_courses(read_course_response(client))
 
 
 def course_page(client: ChaoxingClient, course_id, clazz_id, cpi):
@@ -169,7 +179,7 @@ def same_draft(state: dict, hidden: dict, page_url: str) -> bool:
     # 回看时只关联同一张作答表。若平台改换链接或作答记录，宁可显示无历史。
     return state.get("page_url") == page_url and all(
         state["hidden"].get(key) == hidden.get(key)
-        for key in ("workAnswerId", "answerId", "courseId", "classId", "cpi"))
+        for key in ("workAnswerId", "answerId", "workId", "jobid", "userId", "courseId", "classId", "cpi"))
 
 
 def _remember_page(key, parsed, response, **extra):
@@ -185,6 +195,7 @@ def _remember_page(key, parsed, response, **extra):
         "hidden": parsed["hidden"],
         "questions": parsed["questions"],
         "answer_fields": parsed["answer_fields"],
+        "answer_media": parsed.get("answer_media", {}),
         "page_url": page_url,
         "title": parsed.get("assignment_title", ""),
         "history": history,
@@ -270,21 +281,32 @@ def _blank_answers(raw, expected: int, number: int) -> list[str]:
 
 
 def save_homework(client: ChaoxingClient, work_id: str,
-                  answers: dict[str, str | list[str]]) -> dict:
-    """仅暂存作业/测验答案（pyFlag=1）。
+                  answers: dict[str, str | list[str]], attachments: dict[str, list[str]] | None = None,
+                  confirm_upload: bool = False) -> dict:
+    """仅暂存作业/测验答案（pyFlag=1）。附件和暂存均不自动重试。"""
+    if not _SAVE_LOCK.acquire(blocking=False):
+        raise ChaoxingError("已有暂存操作正在进行，请等回读完成再操作。")
+    try:
+        return _save(client, work_id, answers, attachments, confirm_upload)
+    finally:
+        _SAVE_LOCK.release()
 
-    出于风险控制，本工具【不支持自动提交】：暂存后请在学习通 App/网页中
-    人工核对答案并手动提交。
-    """
+
+def _save(client, work_id, answers, attachments, confirm_upload):
     state = _WORK_CACHE.get(work_id)
     if not state:
         raise ChaoxingError(
             f"内存中没有作业 {work_id} 的作答状态，请先调用 get_homework/get_quiz_questions")
     if not state["action"]:
         raise ChaoxingError(_READ_ONLY_HINT)
-
-    data = dict(state["hidden"])
+    if state.get("refresh_required"):
+        raise ChaoxingError("上次附件或暂存结果尚未核实，请先重新读题并核对学习通草稿，勿直接重发。")
+    if (attachments is not None or confirm_upload) and (not isinstance(attachments, dict) or not attachments):
+        raise ChaoxingError("attachments 请按题目 ID 提供非空文件列表。仅暂存文字时省略附件参数。")
+    data = {}
     qtypes = {q["id"]: q["type"] for q in state["questions"]}
+    if not qtypes or "" in qtypes or len(qtypes) != len(state["questions"]):
+        raise ChaoxingError("题目编号缺失或重复，无法逐题暂存。")
     unknown = [qid for qid in answers if qid not in qtypes]
     if unknown:
         raise ChaoxingError(f"以下题目 id 不在本次作业中: {unknown}")
@@ -299,7 +321,7 @@ def save_homework(client: ChaoxingClient, work_id: str,
         raw = answers[qid]
         editor_fields = state.get("answer_fields", {}).get(qid, [])
         declared = question.get("declared_blanks", 0)
-        if editor_fields or qtype == "4" or declared:
+        if editor_fields or (qtype == "4" and not question.get("rich_answer")) or declared:
             if declared and editor_fields and declared != len(editor_fields):
                 raise ChaoxingError(f"第 {number} 题声明了 {declared} 个空，但只识别到 "
                                     f"{len(editor_fields)} 个独立编辑器，请在学习通核对")
@@ -316,7 +338,7 @@ def save_homework(client: ChaoxingClient, work_id: str,
         if not isinstance(raw, str):
             raise ChaoxingError(f"第 {number} 题请提供单个文本答案")
         data[f"answertype{qid}"] = qtype
-        if not raw.strip():
+        if not raw.strip() and qid not in (attachments or {}) and not state.get("answer_media", {}).get(qid):
             raise ChaoxingError(f"题目 {qid} 有空白答案")
         data[f"answer{qid}"] = _format_answer(qtype, raw)
         sent_counts[qid] = 1
@@ -327,10 +349,18 @@ def save_homework(client: ChaoxingClient, work_id: str,
     post_url = action if action.startswith("http") else urljoin(state["page_url"], action)
     if not is_chaoxing_url(post_url):
         raise ChaoxingError("作业表单的保存地址不属于学习通")
+    if attachments or state.get("answer_media") or any(q.get("attachment_types") for q in state["questions"]):
+        from .answer_upload import save_with_media
+        return save_with_media(client, work_id, state, data, sent_counts, attachments or {}, confirm_upload)
+    return _post_draft(client, state, post_url, {**state["hidden"], **data}, sent_counts)
+
+
+def _post_draft(client, state, post_url, data, sent_counts, *, media=None, uid=None):
     # 诊断只需知道请求中有几个答案及其核对状态。原答案和平台原文不进入记录。
     attempt = {"sent": sent_counts, "receipt": "unknown", "items": {}}
     state.setdefault("history", {})["last_draft"] = attempt
-    resp = client.request("POST", post_url, data=data, max_bytes=_PAGE_LIMIT, headers={
+    resp = client.request("POST", post_url, data=data, max_bytes=_PAGE_LIMIT, expected_uid=uid,
+                          follow_redirects=False, timeout=30, headers={
         "Content-Type": "application/x-www-form-urlencoded",
         "Referer": state["page_url"],
     })
@@ -341,10 +371,12 @@ def save_homework(client: ChaoxingClient, work_id: str,
         body = resp.json()
         flag = body.get("status") if isinstance(body, dict) else None
         accepted = flag if isinstance(flag, bool) else None
-        result = {"response": body}
+        result = {} if media else {"response": body}
     except ValueError:
         accepted = None
-        result = {"http": resp.status_code, "response_excerpt": re.sub(r"\s+", " ", body_text)[:500]}
+        result = {"http": resp.status_code}
+        if not media:
+            result["response_excerpt"] = re.sub(r"\s+", " ", body_text)[:500]
     result.update(status=False, saved_only=True, platform_accepted=accepted)
     if not 200 <= resp.status_code < 300 or accepted is False:
         attempt["receipt"] = "rejected"
@@ -353,7 +385,7 @@ def save_homework(client: ChaoxingClient, work_id: str,
     attempt["receipt"] = "accepted" if accepted else "unknown"
     page_html, reason = "", ""
     try:
-        page = client.follow(state["page_url"], allow_url=_allowed_question_url,
+        page = client.follow(state["page_url"], allow_url=_allowed_question_url, expected_uid=uid, timeout=30,
                              headers={"Cache-Control": "no-cache"}, max_bytes=_PAGE_LIMIT)
         if page.status_code == 200:
             soup = BeautifulSoup(page.text, "html.parser")
@@ -370,7 +402,7 @@ def save_homework(client: ChaoxingClient, work_id: str,
             reason = f"草稿页返回 HTTP {page.status_code}"
     except ChaoxingError:
         reason = "草稿页无法重新打开，请到学习通核对"
-    check = verify_draft(page_html, state["questions"], state.get("answer_fields", {}), data)
+    check = verify_draft(page_html, state["questions"], state.get("answer_fields", {}), data, media)
     if reason:
         check["reason"] = reason
     result["verification"] = check

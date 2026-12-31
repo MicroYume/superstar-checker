@@ -1,22 +1,39 @@
 # superstar-checker
 
 超星学习通 MCP 服务器。支持查询课程、作业、考试和成绩，获取课件，暂存答案，以及将题目导出为 HTML、PDF 或 Markdown。
-也可启动视频和文档学习任务。MCP 服务通过 HTTP 请求访问学习通，扫码登录可在浏览器或原生窗口显示二维码。
+在自建课里可以让 AI 出题，也能用学习通智能导入把 Word 或 PDF 里的题目、配图和解析批量存入题库、作业库或试卷库。也可启动视频和文档学习任务。MCP 服务通过 HTTP 请求访问学习通，扫码登录可在浏览器或原生窗口显示二维码。
 
 ## 安装
 
-在项目根目录打开 PowerShell，使用 Python 3.10 或更新版本：
+**Windows 64 位便携版**：将 `portable` 压缩包完整解压到新目录，保留 `runtime` 文件夹，无需安装 Python。首次使用可双击 `扫码登录（独立窗口）.bat`。升级时更新下方的 MCP 启动路径并重连。
+
+**源码版**：在项目根目录打开 PowerShell，使用 Python 3.10 或更新版本：
 
 ```powershell
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -e .
 ```
 
+更新源码后再运行一次 `.venv\Scripts\python.exe -m pip install -e .`，然后重启客户端里的学习通 MCP 服务。工具列表里应能找到 `smart_import_questions`。
+
 只用命令行也能查成绩、导出 HTML 和 PDF。Windows 便携版解压后直接看下方的 [PowerShell 用法](#windows-powershell)，无需创建虚拟环境。
 
 ## MCP 客户端配置
 
-将示例路径替换为安装后的 `superstar-checker-mcp.exe` 的实际路径：
+便携版将 `command` 换成解压目录中 `runtime\python.exe` 的实际路径，保留 `args`：
+
+```json
+{
+  "mcpServers": {
+    "superstar-checker": {
+      "command": "D:\\Apps\\Superstar_Checker\\runtime\\python.exe",
+      "args": ["-B", "-m", "superstar_checker.server"]
+    }
+  }
+}
+```
+
+源码版将下方路径替换为安装后的 `superstar-checker-mcp.exe` 的实际路径：
 
 ```json
 {
@@ -33,7 +50,17 @@ python -m venv .venv
 | 工具 | 说明 |
 |---|---|
 | `login` / `login_status` / `login_guide` / `logout` | 登录、检查会话、查看本机登录命令、退出。会话保存在 `~/.superstar-checker/session.json` |
-| `get_courses` | 课程列表（course_id / class_id / cpi 是后续所有课程级工具的参数） |
+| `get_courses` | 学生课程和班级，返回学生端工具使用的 `course_id`、`class_id`、`cpi` |
+| `read_question_document` | 本机读取 DOCX、文字 PDF 或 UTF-8 TXT，列出题目、图片位置、重复题和缺解析题号 |
+| `read_document_images` | 按图号分批查看原文图片，核对所属段落或页码 |
+| `smart_import_questions` | 学习通原生智能导入：批量保存到题库新目录、作业库或试卷库，回读比对文字、图片、答案和解析，不发放 |
+| `create_course_class` | 在已有教师课程下新建空班，回读班级名称和人数 |
+| `create_homework` / `get_teacher_homework` | 直接写入教师作业库并逐题校对；按标题查询编号、题量和总分 |
+| `create_exam_paper` | 在学习通试卷库创建普通试卷，逐题核对内容、答案、解析和分值，不发放考试 |
+| `get_teacher_paper` | 按卷名查询题量、满分、发放次数；`check_practice=true` 时核对同账号「模拟学生作答」入口 |
+| `publish_homework` | 单独授权发放，仅支持 0 人测试班，发放后核对该班平台标记 |
+| `prepare_course_authoring` | 旧版只读预检与操作参考，不写入平台 |
+| `get_created_courses` | 只读查看「我教的课」及其班级，包括出现在该栏目中的自建课，与学生待办分开 |
 | `get_chapters` | 章节树，标注每节任务数与完成状态 |
 | `study_chapter` | 文档/阅读打卡（秒级）；`include_videos=true` 时同步刷视频（真实时长，慎用） |
 | `start_studying` | **后台刷整门课**：视频按真实时长 1x 播放，不跳进度；立即返回 |
@@ -55,13 +82,36 @@ python -m venv .venv
 | `get_question_images` | 接着读下一批图片，或按题号、题目 ID 重新看图 |
 | `extract_questions` | 提取作业或章节测验，可选离线 HTML、PDF、Markdown 或在对话中查看 |
 | `review_question_markdown` | 导出 Markdown 后，让有视觉能力的 AI 分批核对题干、选项字母和配图 |
-| `save_homework` | 暂存后重新打开草稿，逐题逐空核对。结果标出空白、不一致和无法读取的位置。正式提交仍由你在学习通完成 |
+| `save_homework` | 暂存整份答案，支持按题附图和上传 Word、PDF 等文件。重新打开草稿核对正文、各空和附件，正式提交由你在学习通完成 |
 | `diagnose_homework` | 按题号检查配图、填空框和最近一次暂存结果，生成可直接转发的问题报告 |
 | `get_homework_score` | 查看本次作答的总分、来源、逐题得分与答案 |
 | `export_mistakes` | 把错题和部分得分题导出为 Markdown，题图保存在同目录的 `images/` 中 |
-| `get_materials` | 章节附件（PPT/PDF/视频）下载直链 |
+| `export_question_import` | 将已有练习卷或新拟的题目生成学习通「智能导入」用的本地 TXT，含答案和解析，不上传 |
+| `create_practice_quiz` | **AI 出题**：对话 AI 按资料或知识点拟题，生成可离线作答、核对解析的 HTML 和可复用的 JSON 题库，无需登录 |
+| `get_materials` | 章节任务点附件（PPT/PDF/视频）下载直链，不含课程「资料」页 |
+| `get_course_data` | **浏览课程「资料」页**：列当前目录条目（文件夹/文件/图书/外链），文件夹的 `cursor` 原样回传逐层展开，`parent_cursor` 返回上一级；`keyword` 按名称筛选，超限 `truncated=true` |
+| `download_course_data` | 下载资料页中的一个文件（`data_id` + 所在目录 `cursor`），带会话 cookie，默认保存到 `~/.superstar-checker/exports/course-data/<course_id>/`，重名自动加序号 |
 
 单选传 `"A"`，多选传 `"ABD"`，判断传 `"true"` 或 `"false"`，简答和论述传纯文本。多空题按页面顺序传列表，如 `{"q1": ["|x|", "电流"]}`。旧写法 `{"q1": "电压|电流"}` 也可用。答案本身含竖线时请用列表。
+
+## 在学习通里出题和建作业
+
+新课先在手机学习通创建。登录后，AI 通过 `get_created_courses` 核对「我教的课」。把文档发给 AI，直接说：
+
+> 把这份 Word 里的原题用智能导入存到《复习课》的试卷库，卷名「期末自测」，每题 5 分。保留配图和解析，导入后逐题核对，检查模拟作答入口。不要发放，也别给我看答案。
+
+| 想做什么 | 告诉 AI | 去学习通哪里找 |
+|---|---|---|
+| 自己做题 | 存为自测卷，检查模拟入口 | [考试 → 试卷库 → 点卷名 → 模拟学生作答](使用说明.md#用建课账号做自测卷) |
+| 给学生留作业 | 存为作业，先不发放 | [作业 → 作业库 → 对应作业 → 发放](使用说明.md#教师发布作业) |
+| 组织正式考试 | 存为考试卷，我自己发放 | [考试 → 试卷库 → 对应试卷 → 发放](使用说明.md#教师发布正式考试) |
+| 留作题库素材 | 存到题库新目录 | [题库 → 指定的新目录](使用说明.md#从-word-或-pdf-智能导入) |
+
+`smart_import_questions` 先在本机整理文档；授权后用学习通智能识别，匹配通过才批量保存。发现重复题先问「有重复的题，是否要保留？」默认建议保留。每批最多 50 题，同名记录只核对、不覆盖。详见[图片、公式、解析和导入后核对](使用说明.md#从-word-或-pdf-智能导入)。
+
+也可以直接说「在《复习课》里出 5 道欧姆定律题，保存为作业『第一章练习』，核对后先别发布」。纯文字新题可用 `create_homework` 或 `create_exam_paper`。保存与发放分开授权；MCP 只可向指定的单个 0 人测试班发放作业，正式考试由教师在学习通发放。
+
+只需要本地文件时，用 `export_question_import` 导出导题文本，或用 `create_practice_quiz` 生成离线练习卷。
 
 ## 从通知读题和看图
 
@@ -72,6 +122,14 @@ python -m venv .venv
 - `number` 表示网页题序，`id` 用于暂存。`stem` 和 `choices` 中的 `[图1]` 是本题第 1 张图。`image_map` 按图像块顺序列出每张图的题号、图号和位置，重复图片只传一次。选项字母缺失或有冲突时，查看 `warning` 并对照原页。
 - 作业、章节测验和对话提取每批最多读取 12 张不同图片，单图下载上限 4 MiB，整批预览上限 8 MiB。把 `next` 原样传给 `get_question_images(cursor=...)`，直到 `complete=true`。同一题也能分批读。`unavailable_images` 只记录本批实际读取失败的图片。需要单独重看第 7 题时可用 `get_question_images(work_id="78", question_number=7)`，章节测验用 `jobid` 作为 `work_id`。
 - `get_homework` 默认读整份作业。可传 `start` 和 `limit` 选题，读完这批配图后按 `next_start` 继续。暂存仍需整份答案。MCP 使用学习通会话读取图片，直接打开图片链接可能遇到 403。小图预览短边至少 32 像素。页面附带的公式源码会随题目显示，纯图片公式仍需看图。
+
+## 答题时附上图片或文档
+
+可以说：「第 2 题写『过程见图』，附上 `D:/复习/电路.png` 和 `D:/复习/推导.pdf`，先给我看文件清单。」也可以明确授权 AI 生成解题过程图并随答案暂存。工具直接使用学习通作答页的上传入口，图片放在正文后面，文档显示为附件卡片。
+
+先用 `get_homework` 或 `get_quiz_questions` 读题。题目有 `attachment_types` 才能添加相应类型：`image` 为图片，`file` 为文档或压缩包。给 `save_homework` 传整份 `answers` 和按**题目 id** 分组的 `attachments`，默认只预览文件清单。用户确认后再传 `confirm_upload=true`。不带附件时仍按原方式暂存文字。
+
+`uploaded_count` 只计上传回执已核实的文件。请同时看 `status` 和 `verification.items` 中的 `text_status`、`attachments.status`。只有重新打开同一份草稿并逐题核对一致才返回 `status=true`。失败时不要自动重发，先到学习通核对已保存内容。详见[参数示例和限制](使用说明.md#作答时上传图片和附件)。
 
 ## 作业暂存漏空、题图看不到时怎么查
 
@@ -209,6 +267,12 @@ Windows PowerShell 5.1 会在旧版 `.cmd` 入口拆开含 `&` 的链接。使�
 .venv\Scripts\superstar-checker.exe inbox-folders
 .venv\Scripts\superstar-checker.exe inbox --folder "课程通知" --unread
 .venv\Scripts\superstar-checker.exe materials <course_id> <class_id> <cpi>
+.venv\Scripts\superstar-checker.exe practice-quiz <练习卷.json> [--prepare-import]
+.venv\Scripts\superstar-checker.exe created-courses
+.venv\Scripts\superstar-checker.exe prepare-authoring homework 我的自测课 --title 第一章作业 --folder 第一章复习 --expected-count 5
+.venv\Scripts\superstar-checker.exe export-question-import <练习卷.json>
+.venv\Scripts\superstar-checker.exe course-data <course_id> <class_id> <cpi> [--cursor <游标>] [--keyword 复习]
+.venv\Scripts\superstar-checker.exe download-data <course_id> <class_id> <cpi> <data_id> [--cursor <游标>]
 ```
 
 ## 测试

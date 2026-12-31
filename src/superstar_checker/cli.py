@@ -7,6 +7,9 @@
   .venv\\Scripts\\superstar-checker.exe login --qr --terminal --half-block  # 半块字符回退
   .venv\\Scripts\\superstar-checker.exe login --qr --terminal --ascii  # ASCII 兼容模式
   superstar-checker courses
+  superstar-checker created-courses
+  superstar-checker prepare-authoring homework 课程名 --title 作业名 --folder 题库目录 --expected-count 5
+  superstar-checker export-question-import <练习卷.json>
   superstar-checker chapters <course_id> <class_id> <cpi>
   superstar-checker study <course_id> <class_id> <cpi> [max_chapters]   # 仅文档
   superstar-checker study-start <course_id> <class_id> <cpi>            # 后台刷课
@@ -17,6 +20,9 @@
   superstar-checker homework-score <course_id> <class_id> <cpi> <work_id>
   superstar-checker export-questions <detail_url> --output html
   superstar-checker materials <course_id> <class_id> <cpi>
+  superstar-checker course-data <course_id> <class_id> <cpi> [--cursor <游标>] [--keyword 复习]
+  superstar-checker practice-quiz <练习卷.json>
+  superstar-checker download-data <course_id> <class_id> <cpi> <data_id> [--cursor <游标>]
 """
 
 import argparse
@@ -86,8 +92,9 @@ def _confirm_account_switch(client, ask=None, write=None) -> bool:
 
 
 def main() -> None:
-    if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
-        sys.stdout.reconfigure(encoding="utf-8")
+    for stream in (sys.stdout, sys.stderr):
+        if stream.encoding and stream.encoding.lower() != "utf-8" and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(prog="superstar-checker", description="超星学习通自测 CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -103,12 +110,30 @@ def main() -> None:
     sub.add_parser("logout", help="清除本地会话")
     sub.add_parser("status", help="会话状态")
 
+    for command, help_text in (
+        ("practice-quiz", "把 AI 拟好的 JSON 题库生成离线练习卷（无需登录）"),
+        ("export-question-import", "生成学习通题库智能导入文本（无需登录，不上传）"),
+    ):
+        p = sub.add_parser(command, help=help_text)
+        p.add_argument("source", help="UTF-8 题库 JSON 路径，格式示例见使用说明.md")
+        if command == "practice-quiz":
+            p.add_argument("--prepare-import", action="store_true", help="同时生成学习通智能导入 TXT，不上传")
+
     def add_course_args(p):
         p.add_argument("course_id")
         p.add_argument("class_id")
         p.add_argument("cpi")
 
-    p = sub.add_parser("courses", help="课程列表")
+    sub.add_parser("courses", help="学生课程列表")
+    sub.add_parser("created-courses", help="只读查询「我教的课」及班级")
+    p = sub.add_parser("prepare-authoring", help="预检学习通教师端任务，输出人工操作参考（新题含答案，未写入平台）")
+    p.add_argument("action", choices=("course", "chapter", "import", "homework", "exam", "self_test"))
+    p.add_argument("course_name")
+    p.add_argument("--course-id", default="")
+    p.add_argument("--title", default="", help="章节、作业或试卷名称")
+    p.add_argument("--folder", default="", help="题库文件夹全名")
+    p.add_argument("--source", help="新题 JSON 文件；复用已有题库时省略")
+    p.add_argument("--expected-count", type=int, default=0, help="复用题库时要核对的题量")
     add_course_args(sub.add_parser("exams", help="只读查看考试列表、状态和截止时间"))
     p = sub.add_parser("exam-score", help="查看已交试卷的本次成绩")
     add_course_args(p)
@@ -175,9 +200,21 @@ def main() -> None:
     p.add_argument("--course-id", default="", help="按课程编号筛选通知")
     p.add_argument("--limit", type=int, default=50)
     p.add_argument("--unread", action="store_true")
-    p = sub.add_parser("materials", help="资料直链")
+    p = sub.add_parser("materials", help="章节任务点附件直链")
     add_course_args(p)
     p.add_argument("--max-chapters", type=int, default=10)
+    p = sub.add_parser("course-data", help="列出课程「资料」页当前目录（章节附件仍用 materials）")
+    add_course_args(p)
+    p.add_argument("--cursor", default="", help="文件夹游标，根目录留空")
+    p.add_argument("--keyword", default="", help="按名称筛选当前目录")
+    p.add_argument("--max-items", type=int, default=200)
+    p = sub.add_parser("download-data", help="下载资料页中的一个文件")
+    add_course_args(p)
+    p.add_argument("data_id")
+    p.add_argument("--cursor", default="", help="文件所在目录的游标，根目录留空")
+    p.add_argument("--filename", default="", help="自定义保存文件名")
+    p.add_argument("--output-dir", default="", help="默认保存到导出目录的 course-data/<course_id>/")
+    p.add_argument("--max-mb", type=int, default=200, help="单个文件大小上限（MiB，默认 200）")
     p = sub.add_parser("homework", help="抓取题目")
     p.add_argument("work_id")
     p.add_argument("detail_url", nargs="?", default="", help="作业详情或作业通知链接")
@@ -189,6 +226,20 @@ def main() -> None:
     p.add_argument("--question", type=int, default=1, help="题号，从 1 开始")
 
     args = parser.parse_args()
+
+    if args.cmd in ("practice-quiz", "export-question-import"):
+        from .practice import read_quiz, write_quiz
+        from .creator_import import write_import
+        label = "练习卷" if args.cmd == "practice-quiz" else "导入文本"
+        try:
+            quiz = read_quiz(args.source)
+            if args.cmd == "practice-quiz":
+                _print(write_quiz(quiz, prepare_import=args.prepare_import))
+            else:
+                _print(write_import(quiz))
+        except (ValueError, OSError) as e:
+            parser.exit(1, f"{label}生成失败：{e}\n")
+        return
 
     from .client import ChaoxingClient, ChaoxingError
     if args.cmd == "diagnose-homework":
@@ -227,6 +278,20 @@ def main() -> None:
         elif args.cmd == "courses":
             from .work import list_courses
             _print(list_courses(client))
+        elif args.cmd == "created-courses":
+            from .creator_courses import list_created_courses
+            client.ensure_login()
+            _print(list_created_courses(client))
+        elif args.cmd == "prepare-authoring":
+            from .creator_authoring import prepare_authoring
+            from .practice import read_quiz
+            try:
+                quiz = read_quiz(args.source) if args.source else None
+                _print(prepare_authoring(client, args.action, args.course_name, course_id=args.course_id,
+                                         title=args.title, folder=args.folder, quiz=quiz,
+                                         expected_count=args.expected_count))
+            except (ValueError, OSError) as exc:
+                parser.exit(1, f"教师端预检失败：{exc}\n")
         elif args.cmd in ("exams", "exam-score"):
             from . import exams
             client.ensure_login()
@@ -360,6 +425,17 @@ def main() -> None:
             from .materials import list_materials
             _print(list_materials(client, args.course_id, args.class_id, args.cpi,
                                   args.max_chapters))
+        elif args.cmd == "course-data":
+            from .course_data import list_course_data
+            client.ensure_login()
+            _print(list_course_data(client, args.course_id, args.class_id, args.cpi,
+                                    args.cursor, args.keyword, args.max_items))
+        elif args.cmd == "download-data":
+            from .course_download import download_course_data
+            client.ensure_login()
+            _print(download_course_data(client, args.course_id, args.class_id, args.cpi,
+                                        args.data_id, args.cursor, args.filename,
+                                        args.output_dir, args.max_mb))
     except ChaoxingError as e:
         print(f"错误: {e}", file=sys.stderr)
         sys.exit(1)

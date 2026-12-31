@@ -11,6 +11,8 @@ from urllib.parse import parse_qs, urljoin, urlparse
 from bs4 import BeautifulSoup
 
 from . import secret_font
+from .answer_media import editor_tools, split_media
+from .draft_check import read_field
 from .question_content import image_reference, read_parts, readable_text, source_evidence
 from .question_tables import QuestionSoup
 
@@ -262,12 +264,49 @@ def work_form(soup):
     return action, hidden
 
 
+def _inspect_answer(block, question, fields, action, tools, media):
+    """单个富文本编辑器与逐空/合并填空分开处理，保留已有附件的对象信息。"""
+    qid = question["id"]
+    name = "answer" + qid
+    form = block.find_parent("form")
+    if not qid or not form or question["type"] in ("0", "1", "3"):
+        return
+    editors = block.find_all("textarea", id=name)
+    single = (len(editors) == 1 and editors[0].get("name") == name and _enabled_answer(editors[0])
+              and not fields and not question["blank_count"] and (form.get("action") or "").strip() == action
+              and question["type"] in ("2", "4", "5", "6", "7", "8"))
+    # 新版 4 为简答；旧版合并填空同样可能标为 4，以实际编辑器为准。
+    init = re.compile(r'''\bUE\.getEditor\(\s*["']''' + re.escape(name) + r'''["']''')
+    if single and any(init.search(str(s.string)) for s in block.find_all("script") if not s.find_parent("textarea")):
+        question["rich_answer"] = True
+        if question["type"] == "4":
+            question["type_name"] = "简答"
+        if tools:
+            question["attachment_types"] = tools
+    for field in fields or [name]:
+        value = read_field(block, field)
+        if value is None and not (single or block.find(["textarea", "input"], attrs={"name": field})):
+            continue
+        _, items = split_media(value)
+        if items == ():
+            continue
+        if items and single and question.get("rich_answer"):
+            media[qid] = items
+            question["attachment_count"] = len(items)
+        else:
+            media[qid] = None
+            question["attachment_warning"] = "答案含无法保留的媒体或编辑器不明确，请在学习通处理。"
+        question.pop("attachment_types", None)
+
+
 def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False,
                     keep_missing_images: bool = False) -> dict:
     """解析作答页，同时保留题目图片和多空编辑器字段映射。"""
     soup = QuestionSoup(html, "html.parser")
     _clean = page_text_cleaner(html)
     action, hidden = work_form(soup)
+    tools = editor_tools(soup, action, hidden)
+    answer_media = {}
     questions = []
     answer_fields = {}
     for block in soup.select("div.singleQuesId") or soup.select("div.questionLi"):
@@ -366,6 +405,8 @@ def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False
         }
         if declared:
             question["declared_blanks"] = declared
+        if action:
+            _inspect_answer(block, question, field_names, action, tools, answer_media)
         if with_content:
             question["stem"] = read_parts(
                 title_el or block, base_url, _clean, skip_options=title_el is None,
@@ -384,7 +425,7 @@ def parse_work_page(html: str, base_url: str = "", *, with_content: bool = False
     return {"action": action, "hidden": hidden, "questions": questions,
             "name": _clean(page_title.get_text(" ", strip=True)) if page_title else "",
             "assignment_title": _clean(heading.get_text(" ", strip=True)) if heading else "",
-            "answer_fields": answer_fields}
+            "answer_fields": answer_fields, "answer_media": answer_media}
 
 
 def parse_work_score(html: str) -> dict:

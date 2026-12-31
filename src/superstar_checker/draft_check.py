@@ -4,10 +4,12 @@ import re
 
 from bs4 import BeautifulSoup
 
+from .answer_media import split_media
+
 
 def _plain(value):
     # 富文本的段落和换行有不同写法。图片等无法按纯文本比较。
-    fragment = BeautifulSoup(value, "html.parser")
+    fragment = value if isinstance(value, BeautifulSoup) else BeautifulSoup(value, "html.parser")
     if fragment.find(["img", "math", "svg", "iframe", "object", "script"]):
         return None
     for tag in fragment.find_all(["br", "p", "div"]):
@@ -15,7 +17,7 @@ def _plain(value):
     return " ".join(fragment.get_text().replace("\u200b", "").split())
 
 
-def _read_field(block, name):
+def read_field(block, name):
     values = []
     choices = []
     has_choice = False
@@ -81,16 +83,28 @@ def _merged_values(value, count):
 def current_editor_states(html, qid, fields, declared):
     block = _question_blocks(html).get(qid)
     if fields:
-        values = [_read_field(block, name) if block is not None else None for name in fields]
+        values = [read_field(block, name) if block is not None else None for name in fields]
     else:
-        value = _read_field(block, f"answer{qid}") if block is not None else None
+        value = read_field(block, f"answer{qid}") if block is not None else None
         values = _merged_values(value, declared) if declared > 1 else [value]
     for value in values:
         text = _plain(value) if value is not None else None
         yield "无法读取" if text is None else ("已有内容" if text else "为空")
 
 
-def verify_draft(html, questions, answer_fields, payload):
+def _verify_media(expected, observed, media):
+    body, _ = split_media(expected)
+    actual, items = split_media(observed)
+    text = _compare(_plain(body) if body is not None else None,
+                    _plain(actual) if actual is not None else None, "")
+    files = _compare(media, items, "")
+    status = next(s for s in ("different", "empty", "unverifiable", "matched") if s in (text, files))
+    return {"status": status, "text_status": text,
+            "attachments": {"status": files, "expected": len(media),
+                            "observed": len(items) if items is not None else None}}
+
+
+def verify_draft(html, questions, answer_fields, payload, media=None):
     blocks = _question_blocks(html)
     details = []
     counts = dict.fromkeys(("matched", "empty", "different", "unverifiable"), 0)
@@ -100,11 +114,16 @@ def verify_draft(html, questions, answer_fields, payload):
         editors = answer_fields.get(qid, [])
         fields = editors or [f"answer{qid}"]
         for index, field in enumerate(fields, 1):
-            value = _read_field(block, field) if block is not None else None
+            value = read_field(block, field) if block is not None else None
             expected = payload[field]
+            if media and qid in media:
+                row = {"question": number, "id": qid, **_verify_media(expected, value, media[qid])}
+                counts[row["status"]] += 1
+                details.append(row)
+                continue
             qtype = "" if editors else question["type"]
             pairs = [(expected, value)]
-            if qtype == "4" and not editors:
+            if qtype == "4" and not question.get("rich_answer"):
                 # 旧版表单把多个空按段落合在一个 answer 字段。
                 paragraphs = BeautifulSoup(expected, "html.parser").find_all("p")
                 if len(paragraphs) > 1:
